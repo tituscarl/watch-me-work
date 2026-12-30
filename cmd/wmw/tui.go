@@ -10,14 +10,19 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
 
-// projW is the PROJECT column width; the title takes what the fixed columns leave.
-const projW = 32
+const (
+	// projW is the max PROJECT column width; the title takes what the fixed columns leave.
+	projW = 32
+	// Layout geometry: 3-line header (bar, divider, blank) + 5-line pinned footer
+	// (divider, detail 1, detail 2, settings, legend).
+	headerLines = 3
+	footerLines = 5
+)
 
 var (
 	stateStyle = map[string]lipgloss.Style{
@@ -61,8 +66,9 @@ type model struct {
 	open      map[string]bool // expanded project groups
 	sel       string          // key of the row under the cursor; rows move as states change
 	cursor    int
-	hx, hy    int // mouse position, hy is -1 when unknown
+	top       int // first visible row index when list exceeds terminal height
 	width     int
+	height    int
 	msg       string
 	cfg       config
 	lastLoad  time.Time // reload is slower than the redraw, see Update
@@ -78,13 +84,42 @@ func version() string {
 	return "unknown"
 }
 
-// settingsRow is the screen line of the idle-notification setting, kept in one
+// bodyHeight returns the number of lines reserved for the session list.
+// When terminal height is known, the footer is pinned to the bottom; otherwise
+// it sizes tightly around the rows.
+func (m model) bodyHeight(total int) int {
+	if m.height > 0 {
+		return max(1, m.height-headerLines-footerLines)
+	}
+	return max(1, total)
+}
+
+// maxVisibleRows returns how many session rows can be shown at once.
+func (m model) maxVisibleRows(total int) int {
+	return min(total, m.bodyHeight(total))
+}
+
+// projWidth scales the PROJECT column down on narrow splits so rows never wrap.
+func (m model) projWidth() int {
+	w := max(24, m.width)
+	return min(projW, max(10, w/3))
+}
+
+// settingsRow is the screen line of the idle/sound settings bar, kept in one
 // place so View draws it where Update expects clicks.
 func (m model) settingsRow() int {
-	if n := len(m.rows()); n > 0 {
-		return n + 3 // header, rows, blank, cwd
-	}
-	return 2 // "no live sessions", blank
+	// header (3) + body + footer divider (1) + detail lines (2)
+	return headerLines + m.bodyHeight(len(m.rows())) + 3
+}
+
+// settingsHitRanges returns [start, end) display columns for "idle: ..." and
+// "sound: ..." on settingsRow.
+func (m model) settingsHitRanges() (idleStart, idleEnd, soundStart, soundEnd int) {
+	idleStart = 2 // 2-space left margin
+	idleEnd = idleStart + lipgloss.Width("idle: "+m.cfg.Idle)
+	soundStart = idleEnd + lipgloss.Width(" · ")
+	soundEnd = soundStart + lipgloss.Width("sound: "+m.cfg.Sound)
+	return
 }
 
 func (m *model) cycleIdle() {
@@ -142,6 +177,9 @@ func (m model) rows() []row {
 		hdr := row{key: "grp:" + p, project: p, s: ss[0], n: len(ss)}
 		for _, s := range ss {
 			hdr.unread = hdr.unread || s.Unread
+			if s.Updated > hdr.s.Updated {
+				hdr.s.Updated = s.Updated
+			}
 		}
 		out = append(out, hdr)
 		if m.open[p] {
@@ -159,7 +197,7 @@ func runTUI() error {
 	os.MkdirAll(filepath.Dir(tuiPidPath()), 0o700)
 	os.WriteFile(tuiPidPath(), []byte(strconv.Itoa(os.Getpid())), 0o600)
 	defer os.Remove(tuiPidPath())
-	_, err := tea.NewProgram(model{width: 80, hy: -1, open: map[string]bool{}, cfg: loadConfig()}, tea.WithAltScreen(), tea.WithMouseAllMotion()).Run()
+	_, err := tea.NewProgram(model{width: 80, open: map[string]bool{}, cfg: loadConfig()}, tea.WithAltScreen(), tea.WithMouseAllMotion()).Run()
 	return err
 }
 
@@ -192,7 +230,7 @@ func (m model) Init() tea.Cmd { return tea.Batch(reload, tick()) }
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
+		m.width, m.height = msg.Width, msg.Height
 	case tickMsg:
 		// the animation wants a 100ms redraw, the session list does not; reading
 		// the log and stat-ing every pid that often is pure waste
@@ -216,28 +254,60 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case jumpMsg:
 		m.msg = string(msg)
 	case tea.MouseMsg:
-		m.hx, m.hy = msg.X, msg.Y
-		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.Y == m.settingsRow() {
-			m.cycleIdle()
-			return m, nil
-		}
-		// header is row 0, sessions start at row 1
-		if r := msg.Y - 1; msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && r >= 0 && r < len(m.rows()) {
-			m.cursor = r
-			return m.activate()
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if msg.Y == m.settingsRow() {
+				m.msg = ""
+				iStart, iEnd, sStart, sEnd := m.settingsHitRanges()
+				switch {
+				case msg.X >= iStart && msg.X < iEnd:
+					m.cycleIdle()
+				case msg.X >= sStart && msg.X < sEnd:
+					m.cycleSound()
+				}
+				return m, nil
+			}
+			// session rows start right below headerLines
+			rs := m.rows()
+			vis := m.maxVisibleRows(len(rs))
+			if idx := msg.Y - headerLines; idx >= 0 && idx < vis && m.top+idx < len(rs) {
+				m.msg = ""
+				m.cursor = m.top + idx
+				return m.activate()
+			}
 		}
 	case tea.KeyMsg:
-		m.hy = -1 // keyboard use drops any stale hover hint
+		m.msg = ""
+		rs := m.rows()
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case "j", "down":
-			if m.cursor < len(m.rows())-1 {
+			if m.cursor < len(rs)-1 {
 				m.cursor++
 			}
 		case "k", "up":
 			if m.cursor > 0 {
 				m.cursor--
+			}
+		case "l", "right":
+			if m.cursor < len(rs) && rs[m.cursor].n > 1 && !m.open[rs[m.cursor].project] {
+				m.open[rs[m.cursor].project] = true
+			}
+		case "h", "left":
+			if m.cursor < len(rs) {
+				r := rs[m.cursor]
+				if r.n > 1 && m.open[r.project] {
+					m.open[r.project] = false
+				} else if r.child {
+					m.open[r.project] = false
+					m.sel = "grp:" + r.project
+					for i, nr := range m.rows() {
+						if nr.key == m.sel {
+							m.cursor = i
+							break
+						}
+					}
+				}
 			}
 		case "enter", " ":
 			return m.activate()
@@ -247,10 +317,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cycleSound()
 		}
 	}
-	if rs := m.rows(); m.cursor < len(rs) {
+	rs := m.rows()
+	if m.cursor >= len(rs) {
+		m.cursor = max(0, len(rs)-1)
+	}
+	if m.cursor < len(rs) {
 		m.sel = rs[m.cursor].key
 	}
+	m.clampScroll(len(rs))
 	return m, nil
+}
+
+func (m *model) clampScroll(total int) {
+	vis := m.maxVisibleRows(total)
+	if m.cursor < m.top {
+		m.top = m.cursor
+	}
+	if m.cursor >= m.top+vis {
+		m.top = m.cursor - vis + 1
+	}
+	if maxTop := max(0, total-vis); m.top > maxTop {
+		m.top = maxTop
+	}
+	if m.top < 0 {
+		m.top = 0
+	}
 }
 
 // activate toggles a project group or focuses a session's terminal.
@@ -272,117 +363,333 @@ func (m model) activate() (tea.Model, tea.Cmd) {
 }
 
 func (m model) View() string {
-	var b strings.Builder
 	rs := m.rows()
+	w := max(24, m.width)
+	now := time.Now().Unix()
+	bodyH := m.bodyHeight(len(rs))
+	divider := "  " + dim.Render(strings.Repeat("─", max(0, w-4)))
+
+	var lines []string
+
+	// Header (3 lines: title + live counts, divider, blank)
+	lines = append(lines, m.renderHeader(w), divider, "")
+
+	// Body (exactly bodyH lines so the footer stays pinned to the bottom)
 	if len(rs) == 0 {
-		b.WriteString(dim.Render("no live sessions") + "\n")
+		lines = append(lines, "  "+dim.Render(fitText("No active sessions — waiting for Claude Code or agy…", max(1, w-4))))
+		for i := 1; i < bodyH; i++ {
+			lines = append(lines, "")
+		}
 	} else {
-		tw := max(20, m.width-projW-7) // mark, gaps, state dot, unread dot
-		b.WriteString(dim.Render("  SESSIONS") + "\n")
-		for i, r := range rs {
-			sel := i == m.cursor
-			// every segment gets the bar background on the selected row; styling the
-			// whole line at once would reset the state color mid-row
-			paint := func(st lipgloss.Style, text string) string {
-				if sel {
-					st = st.Background(barBg)
-				}
-				return st.Render(text)
-			}
-			mark, nameStyle := "  ", plain
-			if sel {
-				mark, nameStyle = "▌ ", bold
-			}
-			flag := " "
-			if r.unread {
-				flag = "•"
-			}
-			dot, dotStyle := stateGlyph(r.s.State)
-			if r.child {
-				// children drop the PROJECT column and hang off the header, so the
-				// branch leads straight into their own dot and title
-				branch := "  ├─ "
-				if i+1 >= len(rs) || !rs[i+1].child {
-					branch = "  └─ "
-				}
-				line := paint(plain, mark) + paint(dim, branch) + paint(dotStyle, dot) + paint(unread, " "+flag) +
-					paint(nameStyle, fmt.Sprintf(" %-*s", projW+tw-4, oneLine(r.s.Title, projW+tw-4)))
-				if sel {
-					line += paint(plain, strings.Repeat(" ", max(0, m.width-lipgloss.Width(line))))
-				}
-				b.WriteString(line + "\n")
-				continue
-			}
-			name := r.project
-			switch {
-			case r.n > 1 && m.open[r.project]:
-				name = fmt.Sprintf("▾ %s (%d)", r.project, r.n)
-			case r.n > 1:
-				name = fmt.Sprintf("▸ %s (%d)", r.project, r.n)
-			}
-			name = fmt.Sprintf("%-*s", projW, oneLine(name, projW))
-			// unread dot sits after the state dot; a header carries it for any child
-			line := paint(plain, mark) + paint(nameStyle, name) + paint(plain, " ")
+		pw := m.projWidth()
+		vis := min(len(rs), bodyH)
+		top := min(m.top, max(0, len(rs)-vis))
+		for i := top; i < top+vis; i++ {
+			lines = append(lines, m.renderRow(rs, i, pw, w, now))
+		}
+		for i := vis; i < bodyH; i++ {
+			lines = append(lines, "")
+		}
+	}
+
+	// Pinned footer (5 lines: divider, detail 1, detail 2, settings, legend)
+	d1, d2 := m.renderDetails(rs, w)
+	lines = append(lines,
+		divider,
+		d1,
+		d2,
+		m.renderSettings(w),
+		m.renderLegend(w),
+	)
+	return strings.Join(lines, "\n")
+}
+
+func (m model) renderHeader(w int) string {
+	left := "  " + bold.Render("wmw")
+	leftW := lipgloss.Width(left)
+
+	counts := map[string]int{}
+	for _, s := range m.sessions {
+		counts[s.State]++
+	}
+	var parts []string
+	for _, st := range []string{"blocked", "failed", "working", "idle"} {
+		if counts[st] > 0 {
+			g, gs := stateGlyph(st)
+			parts = append(parts, gs.Render(g)+" "+dim.Render(fmt.Sprintf("%d %s", counts[st], st)))
+		}
+	}
+	ver := dim.Render(version())
+	right := ver
+	if len(parts) > 0 {
+		summary := strings.Join(parts, dim.Render(" · "))
+		if leftW+2+lipgloss.Width(summary)+2+lipgloss.Width(ver)+2 <= w {
+			right = summary + "  " + ver
+		} else if leftW+2+lipgloss.Width(summary)+2 <= w {
+			right = summary
+		}
+	}
+	rightW := lipgloss.Width(right)
+	if leftW+1+rightW+2 > w {
+		return left
+	}
+	gap := max(1, w-leftW-rightW-2)
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func (m model) renderRow(rs []row, i, pw, w int, now int64) string {
+	r := rs[i]
+	sel := i == m.cursor
+	// every segment gets the bar background on the selected row; styling the
+	// whole line at once would reset the state color mid-row
+	paint := func(st lipgloss.Style, text string) string {
+		if sel {
+			st = st.Background(barBg)
+		}
+		return st.Render(text)
+	}
+	mark, nameStyle := "  ", plain
+	if sel {
+		mark, nameStyle = "▌ ", bold
+	}
+	flag := " "
+	if r.unread {
+		flag = "•"
+	}
+	dot, dotStyle := stateGlyph(r.s.State)
+	age := formatAge(r.s.Updated, now)
+	rightRail := ""
+	if r.n <= 1 && w >= 56 {
+		rightRail = fmt.Sprintf(" %6s %4s  ", r.s.agentName(), age)
+	} else if w >= 36 {
+		rightRail = fmt.Sprintf(" %4s  ", age)
+	}
+	rightW := lipgloss.Width(rightRail)
+
+	var line string
+	if r.child {
+		// children drop the PROJECT column and hang off the header, so the
+		// branch leads straight into their own dot and title
+		branch := "  ├─ "
+		if i+1 >= len(rs) || !rs[i+1].child {
+			branch = "  └─ "
+		}
+		rem := max(0, w-10-rightW-1)
+		line = paint(plain, mark) + paint(dim, branch) + paint(dotStyle, dot) + paint(unread, " "+flag)
+		if rem > 0 {
+			line += paint(plain, " ") + renderDetail(r.s, rem, nameStyle, paint)
+		}
+		if rightRail != "" {
+			line += paint(dim, rightRail)
+		}
+	} else {
+		name := r.project
+		switch {
+		case r.n > 1 && m.open[r.project]:
+			name = fmt.Sprintf("▾ %s (%d)", r.project, r.n)
+		case r.n > 1:
+			name = fmt.Sprintf("▸ %s (%d)", r.project, r.n)
+		}
+		name = fitText(name, pw)
+		rem := max(0, w-(pw+6)-rightW-1)
+		// unread dot sits after the state dot; a header carries it for any child
+		line = paint(plain, mark) + paint(nameStyle, name) + paint(plain, " ") +
+			paint(dotStyle, dot) + paint(unread, " "+flag)
+		if rem > 0 {
 			if r.n > 1 {
-				// a header shows its most urgent child's state, so a collapsed group
-				// can't hide a blocked session; hovering the count explains the rest
-				line += paint(dotStyle, dot) + paint(unread, " "+flag)
-				if m.hy == i+1 && overCount(r, m.hx) {
-					line += paint(dim, " "+oneLine(m.countHint(r), tw))
+				summary := ""
+				if !m.open[r.project] {
+					summary = m.groupSummary(r)
 				}
+				line += paint(plain, " ") + paint(dim, fitText(summary, rem))
 			} else {
-				line += paint(dotStyle, dot) + paint(unread, " "+flag) +
-					paint(plain, fmt.Sprintf(" %-*s", tw, oneLine(r.s.Title, tw)))
+				line += paint(plain, " ") + renderDetail(r.s, rem, plain, paint)
 			}
-			if sel {
-				line += paint(plain, strings.Repeat(" ", max(0, m.width-lipgloss.Width(line))))
-			}
-			b.WriteString(line + "\n")
 		}
-		if m.cursor < len(rs) {
-			b.WriteString("\n" + dim.Render(rs[m.cursor].s.CWD) + "\n")
+		if rightRail != "" {
+			line += paint(dim, rightRail)
 		}
 	}
-	// keep in step with settingsRow: this must land on that line
-	if len(rs) == 0 {
-		b.WriteString("\n")
+	if sel {
+		line += paint(plain, strings.Repeat(" ", max(0, w-lipgloss.Width(line))))
 	}
-	b.WriteString(dim.Render("idle: ") + m.cfg.Idle + dim.Render(" · sound: ") + m.cfg.Sound + dim.Render("   n / s to change   "+version()) + "\n")
-	// below the settings line so it doesn't shift any clickable row
-	var legend []string
+	return line
+}
+
+func (m model) renderDetails(rs []row, w int) (string, string) {
+	innerW := max(1, w-4)
+	if len(rs) == 0 || m.cursor >= len(rs) {
+		if m.msg != "" {
+			return "", "  " + stateStyle["blocked"].Render(fitText(m.msg, innerW))
+		}
+		return "", ""
+	}
+	r := rs[m.cursor]
+	meta := []string{r.s.CWD}
+	if r.n <= 1 {
+		meta = append(meta, r.s.agentName())
+		if tn := termName(r.s); tn != "" {
+			meta = append(meta, tn)
+		}
+	}
+	d1 := "  " + dim.Render(fitText(strings.Join(meta, " · "), innerW))
+
+	var d2 string
+	switch {
+	case m.msg != "":
+		d2 = "  " + stateStyle["blocked"].Render(fitText(m.msg, innerW))
+	case r.n > 1:
+		action := "→ or ↵ to expand"
+		if m.open[r.project] {
+			action = "← or ↵ to collapse"
+		}
+		d2 = "  " + dim.Render(fitText(m.groupSummary(r)+" · "+action, innerW))
+	case (r.s.State == "blocked" || r.s.State == "failed") && r.s.Note != "":
+		g, gs := stateGlyph(r.s.State)
+		d2 = "  " + gs.Render(g+" "+fitText(r.s.Note, max(1, innerW-2)))
+	case r.s.Prompt != "":
+		d2 = "  " + dim.Render(fitText("› "+r.s.Prompt, innerW))
+	case r.s.Title != "":
+		d2 = "  " + dim.Render(fitText(r.s.Title, innerW))
+	}
+	return d1, d2
+}
+
+func (m model) renderSettings(w int) string {
+	left := "  " + dim.Render("idle: ") + m.cfg.Idle + dim.Render(" · sound: ") + m.cfg.Sound
+	leftW := lipgloss.Width(left)
+	for _, hint := range []string{
+		"↑↓ move · ↵ jump · ←→ fold · n/s notify · q quit",
+		"↑↓ · ↵ · ←→ · n/s · q",
+	} {
+		if leftW+2+lipgloss.Width(hint)+2 <= w {
+			gap := w - leftW - lipgloss.Width(hint) - 2
+			return left + strings.Repeat(" ", gap) + dim.Render(hint)
+		}
+	}
+	return left
+}
+
+func (m model) renderLegend(w int) string {
+	var parts []string
 	for _, st := range []string{"working", "blocked", "failed", "idle"} {
 		g, gs := stateGlyph(st)
-		legend = append(legend, gs.Render(g)+dim.Render(" "+st))
+		parts = append(parts, gs.Render(g)+dim.Render(" "+st))
 	}
-	b.WriteString(strings.Join(legend, dim.Render(" · ")) + dim.Render(" · ") + unread.Render("•") + dim.Render(" unread") + "\n")
-	if m.msg != "" { // only failures end up here
-		b.WriteString(m.msg)
+	parts = append(parts, unread.Render("•")+dim.Render(" unread"))
+	full := "  " + strings.Join(parts, dim.Render(" · "))
+	if lipgloss.Width(full) <= w {
+		return full
 	}
-	return b.String()
+	// Narrow fallback: glyphs only with short labels or truncated cleanly.
+	var compact []string
+	for _, st := range []string{"working", "blocked", "failed", "idle"} {
+		g, gs := stateGlyph(st)
+		compact = append(compact, gs.Render(g))
+	}
+	compact = append(compact, unread.Render("•"))
+	return "  " + strings.Join(compact, " ")
 }
 
-// overCount reports whether screen column x sits on the "(n)" of a group header.
-// Layout is: 2-col mark, arrow and space, project name, space, "(n)".
-func overCount(r row, x int) bool {
-	start := 2 + 2 + utf8.RuneCountInString(r.project) + 1
-	end := start + len(fmt.Sprint(r.n)) + 2
-	return end <= 2+projW && x >= start && x < end // false when the name got truncated
+func termName(s Session) string {
+	switch {
+	case s.Pane != "" && s.ITerm != "":
+		return "tmux / iTerm2"
+	case s.Pane != "":
+		return "tmux"
+	case s.ITerm != "":
+		return "iTerm2"
+	case s.Ghostty != "":
+		return "Ghostty"
+	case s.Term != "":
+		return s.Term
+	default:
+		return ""
+	}
 }
 
-func (m model) countHint(r row) string {
+// renderDetail formats the text column for a session: blocked/failed sessions
+// lead with their Note in state color so what needs attention never gets clipped.
+func renderDetail(s Session, width int, titleStyle lipgloss.Style, paint func(lipgloss.Style, string) string) string {
+	if (s.State == "blocked" || s.State == "failed") && s.Note != "" {
+		note := oneLine(s.Note, width)
+		noteW := lipgloss.Width(note)
+		if noteW >= width || s.Title == "" {
+			return paint(stateStyle[s.State], fitText(note, width))
+		}
+		if rem := width - noteW - 3; rem >= 4 {
+			titlePart := fitText(s.Title, rem)
+			return paint(stateStyle[s.State], note) + paint(dim, " · "+titlePart)
+		}
+		return paint(stateStyle[s.State], fitText(note, width))
+	}
+	return paint(titleStyle, fitText(s.Title, width))
+}
+
+// fitText collapses whitespace, truncates to fit width display cells, and pads
+// with trailing spaces to exactly width cells so narrow panes never wrap.
+func fitText(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if lipgloss.Width(s) <= width {
+		return s + strings.Repeat(" ", width-lipgloss.Width(s))
+	}
+	if width == 1 {
+		return "…"
+	}
+	var out []rune
+	used := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if used+rw > width-1 {
+			break
+		}
+		out = append(out, r)
+		used += rw
+	}
+	res := string(out) + "…"
+	if pad := width - lipgloss.Width(res); pad > 0 {
+		res += strings.Repeat(" ", pad)
+	}
+	return res
+}
+
+func formatAge(updated, now int64) string {
+	if updated <= 0 {
+		return ""
+	}
+	d := now - updated
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < 60:
+		return fmt.Sprintf("%ds", d)
+	case d < 3600:
+		return fmt.Sprintf("%dm", d/60)
+	case d < 86400:
+		return fmt.Sprintf("%dh", d/3600)
+	default:
+		return fmt.Sprintf("%dd", d/86400)
+	}
+}
+
+func (m model) groupSummary(r row) string {
 	counts := map[string]int{}
 	for _, s := range m.sessions {
 		if s.Project() == r.project {
 			counts[s.State]++
 		}
 	}
-	parts := []string{fmt.Sprintf("%d Claude sessions", r.n)}
+	var parts []string
 	for _, st := range []string{"blocked", "failed", "working", "idle"} {
 		if counts[st] > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", counts[st], st))
 		}
 	}
-	return strings.Join(append(parts, "click to expand"), " · ")
+	return strings.Join(parts, " · ")
 }
 
 // jump brings the terminal the session runs in to the front. tmux first so the

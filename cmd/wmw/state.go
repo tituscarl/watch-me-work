@@ -19,6 +19,8 @@ type Event struct {
 	TS    int64  `json:"ts"`
 	Ev    string `json:"ev"`
 	SID   string `json:"sid"`
+	Agent string `json:"agent,omitempty"` // "claude" (default when empty) or "agy"
+	PID   int    `json:"pid,omitempty"`   // agent process for agents without a session registry
 	CWD   string `json:"cwd,omitempty"`
 	Pane  string `json:"pane,omitempty"`  // tmux
 	ITerm string `json:"iterm,omitempty"` // iTerm2 session uuid
@@ -31,18 +33,25 @@ type Event struct {
 }
 
 type Session struct {
-	SID, CWD, Pane, ITerm, Ghostty, Term string
-	PID                                  int    // agent process from Claude's registry, 0 when unknown
-	Path                                 string // transcript, where Claude keeps the title
-	Title                                string
-	State                                string // working, idle, blocked, failed
-	Prompt                               string // last thing the user asked
-	Note                                 string // what it is blocked or failed on
-	Unread                               bool   // finished or failed and not opened from the TUI since
-	Updated                              int64
+	SID, Agent, CWD, Pane, ITerm, Ghostty, Term string
+	PID                                         int    // agent process from Claude's registry or hook parent, 0 when unknown
+	Path                                        string // transcript, where the agent keeps titles/prompts
+	Title                                       string
+	State                                       string // working, idle, blocked, failed
+	Prompt                                      string // last thing the user asked
+	Note                                        string // what it is blocked or failed on
+	Unread                                      bool   // finished or failed and not opened from the TUI since
+	Updated                                     int64
 }
 
 func (s Session) Project() string { return filepath.Base(s.CWD) }
+
+func (s Session) agentName() string {
+	if s.Agent == "" {
+		return "claude"
+	}
+	return s.Agent
+}
 
 // Sessions killed without a SessionEnd fall off after this long.
 const stale = 6 * time.Hour
@@ -113,6 +122,12 @@ func fold(evs []Event, now int64) []Session {
 			s = &Session{SID: e.SID, State: "idle"}
 			byID[e.SID] = s
 		}
+		if e.Agent != "" {
+			s.Agent = e.Agent
+		}
+		if e.PID != 0 {
+			s.PID = e.PID
+		}
 		if e.CWD != "" {
 			s.CWD = e.CWD
 		}
@@ -172,6 +187,14 @@ func fold(evs []Event, now int64) []Session {
 	return out
 }
 
+func pidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	return err == nil && p.Signal(syscall.Signal(0)) == nil
+}
+
 func liveSessions() ([]Session, error) {
 	evs, err := readEvents()
 	if err != nil {
@@ -181,19 +204,28 @@ func liveSessions() ([]Session, error) {
 	reg := registry()
 	out := ss[:0]
 	for _, s := range ss {
-		r, known := reg[s.SID]
-		if known && !r.alive {
-			continue // terminal was killed, no SessionEnd ever came
-		}
-		// Esc fires no hook, so an interrupted turn would sit on "working" forever.
-		// Claude's own status flips to idle at that moment, so trust it when it is newer.
-		if known && s.State == "working" && r.Status == "idle" && r.StatusAt/1000 >= s.Updated {
-			s.State = "idle"
-		}
-		if known {
-			s.PID = r.PID
+		if s.agentName() == "agy" {
+			if s.PID != 0 && !pidAlive(s.PID) {
+				continue // agy exited without a SessionEnd hook
+			}
+		} else {
+			r, known := reg[s.SID]
+			if known && !r.alive {
+				continue // terminal was killed, no SessionEnd ever came
+			}
+			// Esc fires no hook, so an interrupted turn would sit on "working" forever.
+			// Claude's own status flips to idle at that moment, so trust it when it is newer.
+			if known && s.State == "working" && r.Status == "idle" && r.StatusAt/1000 >= s.Updated {
+				s.State = "idle"
+			}
+			if known {
+				s.PID = r.PID
+			}
 		}
 		s.Title = title(s)
+		if s.Title == "" && s.Prompt != "" {
+			s.Title = oneLine(s.Prompt, 60)
+		}
 		out = append(out, s)
 	}
 	return out, nil
@@ -285,24 +317,78 @@ func lastTitle(path string) string {
 }
 
 // firstPrompt is the fallback for a young session with no title yet, which is
-// what Claude's own session picker shows too.
+// what Claude's own session picker shows too. Also parses agy's transcript.jsonl.
 func firstPrompt(buf []byte) string {
 	for _, line := range bytes.Split(buf, []byte{'\n'}) {
-		if !bytes.Contains(line, []byte(`"type":"user"`)) {
+		if bytes.Contains(line, []byte(`"type":"user"`)) {
+			var rec struct {
+				Sidechain bool `json:"isSidechain"`
+				Message   struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"message"`
+			}
+			var text string
+			// content is a string for typed prompts and an array for tool results;
+			// slash commands arrive wrapped in <command-...> tags
+			if json.Unmarshal(line, &rec) == nil && !rec.Sidechain &&
+				json.Unmarshal(rec.Message.Content, &text) == nil && text != "" && text[0] != '<' {
+				return oneLine(text, 60)
+			}
+			continue
+		}
+		if bytes.Contains(line, []byte(`"type":"USER_INPUT"`)) {
+			var rec struct {
+				Source  string `json:"source"`
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(line, &rec) == nil && (rec.Source == "" || rec.Source == "USER_EXPLICIT") {
+				if text := extractUserRequest(rec.Content); text != "" {
+					return oneLine(text, 60)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// extractUserRequest unwraps agy's <USER_REQUEST>...</USER_REQUEST> envelope
+// when present, returning plain user text.
+func extractUserRequest(s string) string {
+	const openTag, closeTag = "<USER_REQUEST>", "</USER_REQUEST>"
+	if _, rest, ok := strings.Cut(s, openTag); ok {
+		if body, _, ok := strings.Cut(rest, closeTag); ok {
+			return strings.TrimSpace(body)
+		}
+		return strings.TrimSpace(rest)
+	}
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "<") {
+		return ""
+	}
+	return s
+}
+
+// lastAssistantMessage returns the last non-empty model reply from an agy
+// transcript.jsonl, used as the body of an idle notification.
+func lastAssistantMessage(path string) string {
+	if path == "" {
+		return ""
+	}
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	lines := bytes.Split(buf, []byte{'\n'})
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		if !bytes.Contains(line, []byte(`"type":"PLANNER_RESPONSE"`)) {
 			continue
 		}
 		var rec struct {
-			Sidechain bool `json:"isSidechain"`
-			Message   struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
+			Content string `json:"content"`
 		}
-		var text string
-		// content is a string for typed prompts and an array for tool results;
-		// slash commands arrive wrapped in <command-...> tags
-		if json.Unmarshal(line, &rec) == nil && !rec.Sidechain &&
-			json.Unmarshal(rec.Message.Content, &text) == nil && text != "" && text[0] != '<' {
-			return oneLine(text, 60)
+		if json.Unmarshal(line, &rec) == nil && strings.TrimSpace(rec.Content) != "" {
+			return oneLine(rec.Content, 120)
 		}
 	}
 	return ""

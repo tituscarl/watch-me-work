@@ -11,13 +11,14 @@ go install github.com/tituscarl/watch-me-work/cmd/wmw@latest
 wmw install
 ```
 
-`wmw install` adds hook entries to `~/.claude/settings.json` so Claude Code reports session events. Existing hooks are left untouched and a backup is written next to the file. It is safe to run again after updating.
+`wmw install` adds hook entries for every detected coding agent (`~/.claude/settings.json` for Claude Code and `~/.gemini/config/hooks.json` for Antigravity / `agy`). Pass `wmw install claude` or `wmw install agy` to configure a single agent. Existing hooks are left untouched and a `.bak` backup is written next to each file. It is safe to run again after updating.
 
 Then run `wmw` to open the dashboard. `wmw ls`, `wmw status`, and `wmw wait <project>` give the same information in script-friendly form.
 
 ## Supported coding agents
 
-- Claude Code (for now)
+- Claude Code
+- Antigravity (`agy`)
 
 ## Supported terminals
 

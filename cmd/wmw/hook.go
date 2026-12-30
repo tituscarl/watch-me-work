@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,9 +14,16 @@ import (
 	"unicode/utf8"
 )
 
+type agyToolCall struct {
+	ID   string          `json:"id"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
 // Only the fields we use. A PostToolUse payload can carry a whole file in
 // tool_response; none of that should land in events.jsonl.
 type hookInput struct {
+	// Claude Code fields (snake_case)
 	Event     string `json:"hook_event_name"`
 	SID       string `json:"session_id"`
 	CWD       string `json:"cwd"`
@@ -26,23 +35,150 @@ type hookInput struct {
 	Message   string `json:"message"`
 	LastMsg   string `json:"last_assistant_message"`
 	Error     string `json:"error"`
+
+	// Antigravity (agy) fields (camelCase / protojson)
+	AgyEvent          string       `json:"hookEventName"`
+	ConversationID    string       `json:"conversationId"`
+	WorkspacePaths    []string     `json:"workspacePaths"`
+	TranscriptPath    string       `json:"transcriptPath"`
+	LastUserInput     string       `json:"lastUserInput"`
+	InvocationNum     int          `json:"invocationNum"`
+	ToolCall          *agyToolCall `json:"toolCall"`
+	TerminationReason string       `json:"terminationReason"`
 }
 
 const maxLog = 5 << 20
 
-// runHook is what Claude Code calls. It never fails and never prints:
-// output on PreToolUse would be read as a permission decision.
-func runHook() {
+// runHook is what coding agents call. It never fails; Claude Code expects no
+// stdout (output on PreToolUse would be read as a permission decision), while
+// agy expects a JSON object on stdout.
+func runHook(args []string) {
+	handleHook(args, os.Stdin, os.Stdout)
+}
+
+func handleHook(args []string, r io.Reader, w io.Writer) {
+	var in hookInput
+	json.NewDecoder(r).Decode(&in)
+
+	isAgy := (len(args) > 0 && args[0] == "agy") || in.ConversationID != "" || in.AgyEvent != ""
+	if isAgy {
+		defer fmt.Fprintln(w, "{}")
+		handleAgyHook(in)
+		return
+	}
+	handleClaudeHook(in)
+}
+
+func handleClaudeHook(in hookInput) {
 	// Cursor's embedded Claude and background jobs aren't sessions of ours.
 	if os.Getenv("CLAUDE_JOB_DIR") != "" || os.Getenv("CURSOR_VERSION") != "" {
 		return
 	}
-	var in hookInput
-	json.NewDecoder(os.Stdin).Decode(&in)
 	if in.SID == "" || in.AgentID != "" { // subagents ride on the parent's row
 		return
 	}
 	e := Event{TS: time.Now().Unix(), Ev: in.Event, SID: in.SID, CWD: in.CWD, Path: in.Path}
+	fillTerminal(&e)
+	switch in.Event {
+	case "UserPromptSubmit":
+		e.Text = in.Prompt
+	case "PreToolUse":
+		e.Text = in.Tool
+	case "Notification":
+		if in.NotifType != "permission_prompt" && in.NotifType != "elicitation_dialog" {
+			return // idle_prompt and auth_success change nothing
+		}
+		e.Text = in.Message
+	case "StopFailure":
+		e.Text = in.Error
+	}
+	e.Text = oneLine(e.Text, 200)
+	recordHookEvent(e, in.LastMsg, false)
+}
+
+func handleAgyHook(in hookInput) {
+	// Subagents run with their own conversationId while sharing the root id.
+	if root := os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID"); root != "" && in.ConversationID != "" && root != in.ConversationID {
+		return
+	}
+	if in.ConversationID == "" {
+		return
+	}
+	cwd := in.CWD
+	if cwd == "" && len(in.WorkspacePaths) > 0 {
+		cwd = in.WorkspacePaths[0]
+	}
+	var ev, text, lastMsg string
+	var userCanceled bool
+	switch in.AgyEvent {
+	case "SessionStart":
+		ev = "SessionStart"
+	case "PreInvocation":
+		// PreInvocation fires before every model call in a turn; only the first
+		// marks a new user prompt so tool loops don't spam events.jsonl.
+		if in.InvocationNum != 0 {
+			return
+		}
+		ev = "UserPromptSubmit"
+		text = extractUserRequest(in.LastUserInput)
+	case "PreToolUse":
+		ev = "PreToolUse"
+		text = agyToolNote(in.ToolCall)
+	case "PostToolUse":
+		ev = "PostToolUse"
+	case "Stop":
+		if in.TerminationReason == "ERROR" || in.Error != "" {
+			ev = "StopFailure"
+			text = in.Error
+			if text == "" {
+				text = "error"
+			}
+		} else {
+			ev = "Stop"
+			if in.TerminationReason == "USER_CANCELED" {
+				userCanceled = true
+			} else {
+				lastMsg = lastAssistantMessage(in.TranscriptPath)
+				if lastMsg == "" {
+					lastMsg = extractUserRequest(in.LastUserInput)
+				}
+			}
+		}
+	default:
+		return
+	}
+	e := Event{
+		TS:    time.Now().Unix(),
+		Ev:    ev,
+		SID:   in.ConversationID,
+		Agent: "agy",
+		PID:   agentPID(os.Getppid()),
+		CWD:   cwd,
+		Path:  in.TranscriptPath,
+		Text:  oneLine(text, 200),
+	}
+	fillTerminal(&e)
+	recordHookEvent(e, lastMsg, userCanceled)
+}
+
+func agyToolNote(tc *agyToolCall) string {
+	if tc == nil {
+		return ""
+	}
+	if tc.Name == "ask_question" && len(tc.Args) > 0 {
+		var a struct {
+			Questions []struct {
+				Question string `json:"question"`
+			} `json:"questions"`
+		}
+		if json.Unmarshal(tc.Args, &a) == nil && len(a.Questions) > 0 && a.Questions[0].Question != "" {
+			return a.Questions[0].Question
+		}
+	}
+	return tc.Name
+}
+
+func fillTerminal(e *Event) {
 	// TERM_PROGRAM says which terminal this really is. TMUX_PANE and
 	// ITERM_SESSION_ID get inherited by anything launched from that shell,
 	// VS Code included, so they can't be trusted on their own.
@@ -58,34 +194,24 @@ func runHook() {
 	case "vscode":
 		e.Term = "vscode"
 	}
-	switch in.Event {
-	case "UserPromptSubmit":
-		e.Text = in.Prompt
-	case "PreToolUse":
-		e.Text = in.Tool
-	case "Notification":
-		if in.NotifType != "permission_prompt" && in.NotifType != "elicitation_dialog" {
-			return // idle_prompt and auth_success change nothing
-		}
-		e.Text = in.Message
-	case "StopFailure":
-		e.Text = in.Error
-	}
-	e.Text = oneLine(e.Text, 200)
+}
+
+func recordHookEvent(e Event, lastMsg string, userCanceled bool) {
 	appendEvent(e)
-	// finishing while you're already looking at it doesn't count as unread
-	if (in.Event == "Stop" || in.Event == "StopFailure") && focused(e) {
+	// finishing while you're already looking at it (or canceling it yourself)
+	// doesn't count as unread
+	if userCanceled || ((e.Ev == "Stop" || e.Ev == "StopFailure") && focused(e)) {
 		appendEvent(Event{TS: e.TS, Ev: "Seen", SID: e.SID})
 	}
-	if !tuiOpen() {
+	if userCanceled || !tuiOpen() {
 		return
 	}
 
-	repo := filepath.Base(in.CWD)
+	repo := filepath.Base(e.CWD)
 	c := loadConfig()
-	switch in.Event {
+	switch e.Ev {
 	case "Stop":
-		notify(repo+" is idle", oneLine(in.LastMsg, 120), c.Sound, c.Idle)
+		notify(repo+" is idle", oneLine(lastMsg, 120), c.Sound, c.Idle)
 	case "StopFailure":
 		notify(repo+" failed", e.Text, c.Sound, "both")
 	case "PreToolUse", "Notification":
@@ -196,9 +322,9 @@ func focused(e Event) bool {
 // ttyOf returns the controlling terminal of pid or its nearest ancestor that
 // has one. Hooks run detached, but the agent that spawned them still owns the tty.
 // ponytail: ttys get reused. The jump looks the tty up again from the live
-// pid, so a stale one only matters when Claude's registry has no pid for it.
+// pid, so a stale one only matters when we have no pid for it.
 func ttyOf(pid int) string {
-	for range 5 {
+	for range 8 {
 		out, err := exec.Command("ps", "-o", "tty=,ppid=", "-p", strconv.Itoa(pid)).Output()
 		f := strings.Fields(string(out))
 		if err != nil || len(f) != 2 {
@@ -212,6 +338,34 @@ func ttyOf(pid int) string {
 		}
 	}
 	return ""
+}
+
+// agentPID returns the nearest non-shell ancestor of pid so agents without a
+// session registry (like agy) still disappear from wmw when the agent exits.
+func agentPID(pid int) int {
+	for range 8 {
+		if pid <= 1 {
+			return 0
+		}
+		out, err := exec.Command("ps", "-o", "ppid=,comm=", "-p", strconv.Itoa(pid)).Output()
+		line := strings.TrimSpace(string(out))
+		if err != nil || line == "" {
+			return 0
+		}
+		i := strings.IndexAny(line, " \t")
+		if i < 0 {
+			return 0
+		}
+		ppidStr, comm := line[:i], strings.TrimSpace(line[i:])
+		base := filepath.Base(strings.TrimPrefix(comm, "-"))
+		switch base {
+		case "sh", "bash", "zsh", "dash", "ksh", "fish", "env", "timeout":
+			pid, _ = strconv.Atoi(strings.TrimSpace(ppidStr))
+		default:
+			return pid
+		}
+	}
+	return 0
 }
 
 func appendEvent(e Event) {

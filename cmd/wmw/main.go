@@ -1,5 +1,5 @@
-// Command wmw, watch me work, tracks Claude Code sessions across repos and
-// tells you when one needs you.
+// Command wmw, watch me work, tracks AI coding agent sessions (Claude Code,
+// Antigravity) across repos and tells you when one needs you.
 package main
 
 import (
@@ -25,9 +25,9 @@ func main() {
 	case "tui":
 		err = runTUI()
 	case "hook":
-		runHook()
+		runHook(os.Args[2:])
 	case "install":
-		err = runInstall()
+		err = runInstall(os.Args[2:])
 	case "ls":
 		err = runLs()
 	case "status":
@@ -39,7 +39,7 @@ func main() {
 	case "version", "--version", "-v":
 		fmt.Println(version())
 	default:
-		fmt.Fprintln(os.Stderr, "usage: wmw [ls | status | wait <project> [state...] | config ... | install | version]  (no args opens the TUI)")
+		fmt.Fprintln(os.Stderr, "usage: wmw [ls | status | wait <project> [state...] | config ... | install [claude|agy] | version]  (no args opens the TUI)")
 		os.Exit(2)
 	}
 	if err != nil {
@@ -147,18 +147,52 @@ func runConfig(args []string) error {
 
 var hookEvents = []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "StopFailure", "SessionEnd"}
 
-// runInstall adds our hooks to ~/.claude/settings.json next to whatever is
-// already there. Safe to run twice.
-func runInstall() error {
+// runInstall adds our hooks for Claude Code (~/.claude/settings.json),
+// Antigravity (~/.gemini/config/hooks.json), or both when detected. Safe to run twice.
+func runInstall(args []string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	exe, _ = filepath.EvalSymlinks(exe)
-	cmd := "'" + exe + "' hook"
-
 	home, _ := os.UserHomeDir()
+
+	var claude, agy bool
+	switch {
+	case len(args) == 0:
+		_, errC := os.Stat(filepath.Join(home, ".claude"))
+		_, errA := os.Stat(filepath.Join(home, ".gemini"))
+		claude, agy = errC == nil, errA == nil
+		if !claude && !agy {
+			return errors.New("neither ~/.claude nor ~/.gemini found; pass `wmw install claude` or `wmw install agy`")
+		}
+	case len(args) == 1 && args[0] == "claude":
+		claude = true
+	case len(args) == 1 && args[0] == "agy":
+		agy = true
+	default:
+		return errors.New("usage: wmw install [claude | agy]")
+	}
+
+	if claude {
+		if err := installClaude(home, exe); err != nil {
+			return err
+		}
+	}
+	if agy {
+		if err := installAgy(home, exe); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func installClaude(home, exe string) error {
+	cmd := "'" + exe + "' hook"
 	path := filepath.Join(home, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	settings := map[string]any{}
 	mode := fs.FileMode(0o600)
 	if b, err := os.ReadFile(path); err == nil {
@@ -188,6 +222,51 @@ func runInstall() error {
 	}
 	settings["hooks"] = hooks
 
+	if err := writeJSONFile(path, settings, mode); err != nil {
+		return err
+	}
+	fmt.Println("hooks installed in", path, "(backup at .bak)")
+	return nil
+}
+
+func installAgy(home, exe string) error {
+	cmd := "'" + exe + "' hook agy"
+	path := filepath.Join(home, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	cfg := map[string]any{}
+	mode := fs.FileMode(0o600)
+	if b, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if st, err := os.Stat(path); err == nil {
+			mode = st.Mode()
+		}
+		os.WriteFile(path+".bak", b, mode)
+	}
+	handler := map[string]any{"type": "command", "command": cmd, "timeout": 5}
+	toolMatcher := []any{map[string]any{
+		"matcher": "ask_question|notify_user",
+		"hooks":   []any{handler},
+	}}
+	cfg["wmw"] = map[string]any{
+		"SessionStart":  []any{handler},
+		"PreInvocation": []any{handler},
+		"PreToolUse":    toolMatcher,
+		"PostToolUse":   toolMatcher,
+		"Stop":          []any{handler},
+	}
+
+	if err := writeJSONFile(path, cfg, mode); err != nil {
+		return err
+	}
+	fmt.Println("hooks installed in", path, "(backup at .bak)")
+	return nil
+}
+
+func writeJSONFile(path string, v any, mode fs.FileMode) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return err
@@ -196,9 +275,5 @@ func runInstall() error {
 	enc := json.NewEncoder(f)
 	enc.SetEscapeHTML(false) // keep other people's ">/dev/null" readable
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(settings); err != nil {
-		return err
-	}
-	fmt.Println("hooks installed in", path, "(backup at .bak)")
-	return nil
+	return enc.Encode(v)
 }
