@@ -808,7 +808,7 @@ func jump(s Session) string {
 		}
 	}
 	if s.Ghostty != "" {
-		cmd := exec.Command("osascript", "-", s.Ghostty)
+		cmd := exec.Command("osascript", "-", s.Ghostty, selfGhosttyTTY())
 		cmd.Stdin = strings.NewReader(ghosttyFocus)
 		if res, err := cmd.Output(); err != nil || strings.TrimSpace(string(res)) != "ok" {
 			problems = append(problems, "Ghostty terminal gone")
@@ -831,10 +831,69 @@ func jump(s Session) string {
 	return s.Project() + ": " + strings.Join(problems, ", ")
 }
 
+// selfGhosttyTTY returns the Ghostty tty running wmw itself, used so jumping
+// from Ghostty's Quick Terminal to a regular window can dismiss the panel.
+func selfGhosttyTTY() string {
+	if os.Getenv("TMUX") != "" {
+		if out, err := exec.Command("tmux", "display-message", "-p", "#{client_tty}").Output(); err == nil {
+			if t := strings.TrimSpace(string(out)); strings.HasPrefix(t, "/dev/") {
+				return t
+			}
+		}
+	}
+	return ttyOf(os.Getpid())
+}
+
 const ghosttyFocus = `on run argv
+  set targetTTY to item 1 of argv
+  set selfTTY to ""
+  if (count of argv) >= 2 then set selfTTY to item 2 of argv
   tell application "Ghostty"
+    set targetTerm to missing value
+    set targetTab to missing value
+    set targetWin to missing value
+    set selfInWindow to false
+    repeat with w in windows
+      repeat with tb in tabs of w
+        repeat with t in terminals of tb
+          set curTTY to tty of t
+          if curTTY is targetTTY then
+            set targetTerm to t
+            set targetTab to tb
+            set targetWin to w
+          end if
+          if selfTTY is not "" and curTTY is selfTTY then
+            set selfInWindow to true
+          end if
+        end repeat
+      end repeat
+    end repeat
+    if targetTerm is not missing value then
+      set closedQuick to false
+      if selfTTY is not "" and not selfInWindow then
+        repeat with t in terminals
+          if tty of t is selfTTY then
+            perform action "toggle_quick_terminal" on t
+            set closedQuick to true
+            exit repeat
+          end if
+        end repeat
+      end if
+      select tab targetTab
+      activate window targetWin
+      focus targetTerm
+      activate
+      if closedQuick then
+        delay 0.25
+        select tab targetTab
+        activate window targetWin
+        focus targetTerm
+        activate
+      end if
+      return "ok"
+    end if
     repeat with t in terminals
-      if tty of t is item 1 of argv then
+      if tty of t is targetTTY then
         focus t
         activate
         return "ok"
