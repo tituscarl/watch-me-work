@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -108,9 +110,8 @@ func readEvents() ([]Event, error) {
 
 var statePrio = map[string]int{"blocked": 0, "failed": 1, "working": 2, "idle": 3}
 
-// fold replays the log into the current state of every live session,
-// most urgent first.
-func fold(evs []Event, now int64) []Session {
+// foldAll replays the event log into every session not explicitly closed by SessionEnd.
+func foldAll(evs []Event) map[string]*Session {
 	byID := map[string]*Session{}
 	for _, e := range evs {
 		if e.Ev == "SessionEnd" {
@@ -119,6 +120,11 @@ func fold(evs []Event, now int64) []Session {
 		}
 		s := byID[e.SID]
 		if s == nil {
+			if e.Ev == "Seen" {
+				// Clicking a scanned session without prior hook events logs Seen;
+				// do not let that materialize a blank ghost session.
+				continue
+			}
 			s = &Session{SID: e.SID, State: "idle"}
 			byID[e.SID] = s
 		}
@@ -169,12 +175,10 @@ func fold(evs []Event, now int64) []Session {
 			s.State, s.Note, s.Unread = "failed", e.Text, true
 		}
 	}
-	var out []Session
-	for _, s := range byID {
-		if now-s.Updated < int64(stale/time.Second) {
-			out = append(out, *s)
-		}
-	}
+	return byID
+}
+
+func sortSessions(out []Session) {
 	sort.Slice(out, func(i, j int) bool {
 		if statePrio[out[i].State] != statePrio[out[j].State] {
 			return statePrio[out[i].State] < statePrio[out[j].State]
@@ -184,6 +188,19 @@ func fold(evs []Event, now int64) []Session {
 		}
 		return out[i].SID < out[j].SID // ties would otherwise reshuffle every tick
 	})
+}
+
+// fold replays the log into the current state of every live session,
+// most urgent first.
+func fold(evs []Event, now int64) []Session {
+	byID := foldAll(evs)
+	var out []Session
+	for _, s := range byID {
+		if now-s.Updated < int64(stale/time.Second) {
+			out = append(out, *s)
+		}
+	}
+	sortSessions(out)
 	return out
 }
 
@@ -195,39 +212,217 @@ func pidAlive(pid int) bool {
 	return err == nil && p.Signal(syscall.Signal(0)) == nil
 }
 
+// Injectable hooks for testing process-based discovery without host interference.
+var (
+	scanAgyFn = scanAgySessionsCached
+	ttyOfFn   = ttyOfCached
+)
+
 func liveSessions() ([]Session, error) {
 	evs, err := readEvents()
 	if err != nil {
 		return nil, err
 	}
-	ss := fold(evs, time.Now().Unix())
+	now := time.Now().Unix()
+	staleSec := int64(stale / time.Second)
+	home, _ := os.UserHomeDir()
+	inGhostty := os.Getenv("TERM_PROGRAM") == "ghostty"
+
+	byID := foldAll(evs)
 	reg := registry()
-	out := ss[:0]
-	for _, s := range ss {
+	agyDisc := scanAgyFn()
+
+	agyBySID := make(map[string]discoveredAgy, len(agyDisc))
+	agyLocksByPID := map[int]map[string]bool{}
+	for _, d := range agyDisc {
+		if d.SID != "" {
+			agyBySID[d.SID] = d
+			if agyLocksByPID[d.PID] == nil {
+				agyLocksByPID[d.PID] = map[string]bool{}
+			}
+			agyLocksByPID[d.PID][d.SID] = true
+		}
+	}
+
+	var out []Session
+	seenSID := make(map[string]bool, len(byID))
+	seenPID := map[int]bool{}
+
+	for _, sp := range byID {
+		s := *sp
+		isStale := now-s.Updated >= staleSec
+
 		if s.agentName() == "agy" {
+			d, hasDisc := agyBySID[s.SID]
+			if hasDisc {
+				if s.PID == 0 && d.PID != 0 {
+					s.PID = d.PID
+				}
+				if s.CWD == "" && d.CWD != "" {
+					s.CWD = d.CWD
+				}
+				if s.Path == "" && d.Path != "" {
+					s.Path = d.Path
+				}
+				if s.Ghostty == "" && s.Pane == "" && s.ITerm == "" && s.Term == "" && inGhostty && d.TTY != "" {
+					s.Ghostty = d.TTY
+				}
+				if s.Updated == 0 && d.Updated != 0 {
+					s.Updated = d.Updated
+				}
+			}
 			if s.PID != 0 && !pidAlive(s.PID) {
 				continue // agy exited without a SessionEnd hook
+			}
+			if locks := agyLocksByPID[s.PID]; len(locks) > 0 && !locks[s.SID] {
+				continue // process moved on to another conversation (e.g. /new)
+			}
+			confirmedLive := hasDisc || (s.PID != 0 && pidAlive(s.PID))
+			if isStale && !confirmedLive {
+				continue
+			}
+			if isAgySubagent(s) {
+				continue // subagent whose SessionStart ran before its transcript was written
 			}
 		} else {
 			r, known := reg[s.SID]
 			if known && !r.alive {
 				continue // terminal was killed, no SessionEnd ever came
 			}
-			// Esc fires no hook, so an interrupted turn would sit on "working" forever.
-			// Claude's own status flips to idle at that moment, so trust it when it is newer.
-			if known && s.State == "working" && r.Status == "idle" && r.StatusAt/1000 >= s.Updated {
-				s.State = "idle"
-			}
 			if known {
 				s.PID = r.PID
+				if s.CWD == "" && r.CWD != "" {
+					s.CWD = r.CWD
+				}
+				if s.Path == "" && r.CWD != "" {
+					s.Path = claudeTranscriptPath(home, r.CWD, s.SID)
+				}
+				if s.Ghostty == "" && s.Pane == "" && s.ITerm == "" && s.Term == "" && inGhostty {
+					s.Ghostty = ttyOfFn(r.PID)
+				}
+				// Esc fires no hook, so an interrupted turn would sit on "working" forever.
+				// Claude's own status flips to idle at that moment, so trust it when it is newer.
+				if s.State == "working" && r.Status == "idle" && r.StatusAt/1000 >= s.Updated {
+					s.State = "idle"
+				} else if s.State == "idle" && r.Status == "busy" && r.StatusAt/1000 > s.Updated {
+					s.State = "working"
+				}
+			} else if s.PID != 0 && !pidAlive(s.PID) {
+				continue // exited without a registry entry or SessionEnd hook
 			}
+			confirmedLive := (known && r.alive) || (s.PID != 0 && pidAlive(s.PID))
+			if isStale && !confirmedLive {
+				continue
+			}
+			s.Title = title(s)
+			if s.Title == "" && known && r.Name != "" {
+				s.Title = oneLine(r.Name, 60)
+			}
+			if s.Title == "" && s.Prompt != "" {
+				s.Title = oneLine(s.Prompt, 60)
+			}
+			out = append(out, s)
+			seenSID[s.SID] = true
+			if s.PID != 0 {
+				seenPID[s.PID] = true
+			}
+			continue
 		}
+
 		s.Title = title(s)
 		if s.Title == "" && s.Prompt != "" {
 			s.Title = oneLine(s.Prompt, 60)
 		}
 		out = append(out, s)
+		seenSID[s.SID] = true
+		if s.PID != 0 {
+			seenPID[s.PID] = true
+		}
 	}
+
+	// Discover running Claude Code sessions that have no hook events yet (or were
+	// started before hooks were installed / after log rotation).
+	for _, r := range reg {
+		if !r.alive || seenSID[r.SID] {
+			continue
+		}
+		st := "idle"
+		if r.Status == "busy" {
+			st = "working"
+		}
+		tp := claudeTranscriptPath(home, r.CWD, r.SID)
+		upd := r.updatedSec()
+		if upd == 0 && tp != "" {
+			if info, err := os.Stat(tp); err == nil {
+				upd = info.ModTime().Unix()
+			}
+		}
+		ghostty := ""
+		if inGhostty {
+			ghostty = ttyOfFn(r.PID)
+		}
+		s := Session{
+			SID:     r.SID,
+			Agent:   "claude",
+			PID:     r.PID,
+			CWD:     r.CWD,
+			Ghostty: ghostty,
+			Path:    tp,
+			State:   st,
+			Updated: upd,
+		}
+		s.Title = title(s)
+		if s.Title == "" && r.Name != "" {
+			s.Title = oneLine(r.Name, 60)
+		}
+		out = append(out, s)
+		seenSID[s.SID] = true
+		if s.PID != 0 {
+			seenPID[s.PID] = true
+		}
+	}
+
+	// Discover running agy sessions that have no hook events yet.
+	for _, d := range agyDisc {
+		if d.SID != "" {
+			if seenSID[d.SID] {
+				continue
+			}
+			if d.Path != "" && isAgySubagent(Session{SID: d.SID, Path: d.Path}) {
+				continue
+			}
+		} else {
+			if seenPID[d.PID] {
+				continue
+			}
+		}
+		sid := d.SID
+		if sid == "" {
+			sid = fmt.Sprintf("agy-pid-%d", d.PID)
+		}
+		ghostty := ""
+		if inGhostty && d.TTY != "" {
+			ghostty = d.TTY
+		}
+		s := Session{
+			SID:     sid,
+			Agent:   "agy",
+			PID:     d.PID,
+			CWD:     d.CWD,
+			Ghostty: ghostty,
+			Path:    d.Path,
+			State:   "idle",
+			Updated: d.Updated,
+		}
+		s.Title = title(s)
+		out = append(out, s)
+		seenSID[s.SID] = true
+		if s.PID != 0 {
+			seenPID[s.PID] = true
+		}
+	}
+
+	sortSessions(out)
 	return out, nil
 }
 
@@ -235,11 +430,49 @@ func liveSessions() ([]Session, error) {
 // ponytail: undocumented, so anything odd about a file just means we ignore it
 // and fall back to the hooks.
 type registryEntry struct {
-	SID      string `json:"sessionId"`
-	PID      int    `json:"pid"`
-	Status   string `json:"status"`          // busy, idle
-	StatusAt int64  `json:"statusUpdatedAt"` // ms
-	alive    bool
+	SID       string `json:"sessionId"`
+	PID       int    `json:"pid"`
+	CWD       string `json:"cwd"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`          // busy, idle
+	StatusAt  int64  `json:"statusUpdatedAt"` // ms
+	UpdatedAt int64  `json:"updatedAt"`       // ms
+	StartedAt int64  `json:"startedAt"`       // ms
+	alive     bool
+}
+
+func (r registryEntry) updatedSec() int64 {
+	ms := r.StatusAt
+	if r.UpdatedAt > ms {
+		ms = r.UpdatedAt
+	}
+	if r.StartedAt > ms {
+		ms = r.StartedAt
+	}
+	if ms <= 0 {
+		return 0
+	}
+	return ms / 1000
+}
+
+func claudeTranscriptPath(home, cwd, sid string) string {
+	if home == "" || cwd == "" || sid == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(cwd))
+	for _, r := range cwd {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	p := filepath.Join(home, ".claude", "projects", b.String(), sid+".jsonl")
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	return ""
 }
 
 func registry() map[string]registryEntry {
@@ -261,6 +494,241 @@ func registry() map[string]registryEntry {
 	return out
 }
 
+type discoveredAgy struct {
+	PID     int
+	SID     string // conversationId from presence/<id>.lock, empty if none yet
+	CWD     string
+	TTY     string
+	Path    string // transcript.jsonl (fallback transcript_full.jsonl) if present
+	Updated int64  // transcript mtime in unix seconds, 0 when unknown
+}
+
+var (
+	agyScanMu    sync.Mutex
+	agyScanCache struct {
+		home string
+		at   time.Time
+		data []discoveredAgy
+	}
+
+	ttyCacheMu sync.Mutex
+	ttyCache   = map[int]struct {
+		tty string
+		at  time.Time
+	}{}
+)
+
+func ttyOfCached(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	ttyCacheMu.Lock()
+	if c, ok := ttyCache[pid]; ok && time.Since(c.at) < 5*time.Second {
+		ttyCacheMu.Unlock()
+		return c.tty
+	}
+	ttyCacheMu.Unlock()
+
+	t := ttyOf(pid)
+	ttyCacheMu.Lock()
+	ttyCache[pid] = struct {
+		tty string
+		at  time.Time
+	}{t, time.Now()}
+	ttyCacheMu.Unlock()
+	return t
+}
+
+func scanAgySessionsCached() []discoveredAgy {
+	home, _ := os.UserHomeDir()
+	agyScanMu.Lock()
+	if agyScanCache.home == home && time.Since(agyScanCache.at) < 3*time.Second {
+		data := agyScanCache.data
+		agyScanMu.Unlock()
+		return data
+	}
+	agyScanMu.Unlock()
+
+	data := scanAgySessions(home)
+	agyScanMu.Lock()
+	agyScanCache.home = home
+	agyScanCache.at = time.Now()
+	agyScanCache.data = data
+	agyScanMu.Unlock()
+	return data
+}
+
+func scanAgySessions(home string) []discoveredAgy {
+	if home == "" {
+		return nil
+	}
+	psOut, err := exec.Command("ps", "-axo", "pid=,tty=,comm=").Output()
+	if err != nil || len(psOut) == 0 {
+		return nil
+	}
+	ttys := parseAgyPS(psOut)
+	if len(ttys) == 0 {
+		return nil
+	}
+	pids := make([]int, 0, len(ttys))
+	for pid := range ttys {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids)
+	pidStrs := make([]string, len(pids))
+	for i, pid := range pids {
+		pidStrs[i] = strconv.Itoa(pid)
+	}
+	// lsof may exit non-zero if a PID disappears mid-scan or has unreadable FDs
+	// while still outputting valid records for the remaining processes.
+	lsofOut, _ := exec.Command("lsof", "-n", "-P", "-a", "-p", strings.Join(pidStrs, ","), "-Fn").Output()
+	if len(lsofOut) == 0 {
+		return nil
+	}
+	geminiPrefix := filepath.Join(home, ".gemini") + string(filepath.Separator)
+	return parseAgyLsof(lsofOut, ttys, geminiPrefix)
+}
+
+func parseAgyPS(out []byte) map[int]string {
+	res := map[int]string{}
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		i := strings.IndexAny(line, " \t")
+		if i < 0 {
+			continue
+		}
+		pid, err := strconv.Atoi(line[:i])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		rest := strings.TrimSpace(line[i:])
+		j := strings.IndexAny(rest, " \t")
+		if j < 0 {
+			continue
+		}
+		ttyStr := rest[:j]
+		comm := strings.TrimSpace(rest[j:])
+		if filepath.Base(strings.TrimPrefix(comm, "-")) != "agy" {
+			continue
+		}
+		tty := ""
+		if strings.Trim(ttyStr, "?") != "" {
+			tty = "/dev/" + ttyStr
+		}
+		res[pid] = tty
+	}
+	return res
+}
+
+func parseAgyLsof(out []byte, ttys map[int]string, geminiPrefix string) []discoveredAgy {
+	type lockRef struct {
+		appDir string
+		sid    string
+	}
+	type procInfo struct {
+		cwd       string
+		homeMatch bool
+		locks     []lockRef
+		seenLock  map[string]bool
+	}
+	byPID := map[int]*procInfo{}
+	var pidOrder []int
+	curPID := 0
+	curFD := ""
+
+	const presenceMarker = string(filepath.Separator) + "presence" + string(filepath.Separator)
+
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		line := sc.Text()
+		if len(line) < 2 {
+			continue
+		}
+		tag, val := line[0], line[1:]
+		switch tag {
+		case 'p':
+			pid, err := strconv.Atoi(val)
+			if err != nil || pid <= 0 {
+				curPID = 0
+				continue
+			}
+			curPID = pid
+			curFD = ""
+			if byPID[pid] == nil {
+				byPID[pid] = &procInfo{seenLock: map[string]bool{}}
+				pidOrder = append(pidOrder, pid)
+			}
+		case 'f':
+			curFD = val
+		case 'n':
+			info := byPID[curPID]
+			if info == nil {
+				continue
+			}
+			if curFD == "cwd" && info.cwd == "" {
+				info.cwd = val
+			}
+			if geminiPrefix != "" && strings.HasPrefix(val, geminiPrefix) {
+				info.homeMatch = true
+				if strings.HasSuffix(val, ".lock") {
+					if idx := strings.LastIndex(val, presenceMarker); idx >= 0 {
+						appDir := val[:idx]
+						sid := strings.TrimSuffix(val[idx+len(presenceMarker):], ".lock")
+						if sid != "" && !strings.ContainsRune(sid, filepath.Separator) && !info.seenLock[sid] {
+							info.seenLock[sid] = true
+							info.locks = append(info.locks, lockRef{appDir: appDir, sid: sid})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	sort.Ints(pidOrder)
+	var disc []discoveredAgy
+	for _, pid := range pidOrder {
+		info := byPID[pid]
+		if !info.homeMatch {
+			continue
+		}
+		if len(info.locks) > 0 {
+			for _, lk := range info.locks {
+				tp, upd := agyTranscriptFor(lk.appDir, lk.sid)
+				disc = append(disc, discoveredAgy{
+					PID:     pid,
+					SID:     lk.sid,
+					CWD:     info.cwd,
+					TTY:     ttys[pid],
+					Path:    tp,
+					Updated: upd,
+				})
+			}
+		} else if info.cwd != "" {
+			disc = append(disc, discoveredAgy{
+				PID: pid,
+				CWD: info.cwd,
+				TTY: ttys[pid],
+			})
+		}
+	}
+	return disc
+}
+
+func agyTranscriptFor(appDir, sid string) (path string, updated int64) {
+	logsDir := filepath.Join(appDir, "brain", sid, ".system_generated", "logs")
+	for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+		p := filepath.Join(logsDir, name)
+		if st, err := os.Stat(p); err == nil {
+			return p, st.ModTime().Unix()
+		}
+	}
+	return "", 0
+}
+
 // Claude rewrites an ai-title record in the transcript every turn, and /rename
 // appends a custom-title. Reading the file is cheap but not free, so cache briefly.
 var (
@@ -269,7 +737,79 @@ var (
 		t  string
 		at time.Time
 	}{}
+
+	subagentMu    sync.Mutex
+	subagentCache = map[string]struct {
+		sub bool
+		at  time.Time
+	}{}
 )
+
+func isAgySubagent(s Session) bool {
+	if s.Path == "" {
+		return false
+	}
+	key := s.SID + "\x00" + s.Path
+	subagentMu.Lock()
+	if c, ok := subagentCache[key]; ok && time.Since(c.at) < 5*time.Second {
+		subagentMu.Unlock()
+		return c.sub
+	}
+	subagentMu.Unlock()
+
+	sub, known := agySubagentTranscript(s.Path)
+	if known {
+		subagentMu.Lock()
+		subagentCache[key] = struct {
+			sub bool
+			at  time.Time
+		}{sub, time.Now()}
+		subagentMu.Unlock()
+	}
+	return sub
+}
+
+// agySubagentTranscript reports whether an agy transcript belongs to a subagent
+// rather than a user-initiated session. Subagents receive their assignment as a
+// SYSTEM_MESSAGE ([Message] ... sender=<parent>) and never have a USER_INPUT
+// before the model starts responding. known is false when the file does not
+// exist yet or has no decisive step yet.
+func agySubagentTranscript(path string) (subagent, known bool) {
+	if path == "" {
+		return false, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, false
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	for range 32 {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			var rec struct {
+				Type    string `json:"type"`
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(line, &rec) == nil {
+				switch rec.Type {
+				case "USER_INPUT":
+					return false, true
+				case "SYSTEM_MESSAGE":
+					if strings.Contains(rec.Content, "[Message]") && strings.Contains(rec.Content, "sender=") {
+						return true, true
+					}
+				case "PLANNER_RESPONSE":
+					return true, true
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return false, false
+}
 
 func title(s Session) string {
 	if s.Path == "" {

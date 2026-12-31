@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -59,7 +61,46 @@ type (
 	tickMsg     time.Time
 	sessionsMsg []Session
 	jumpMsg     string
+	stopMsg     struct {
+		text string
+		err  bool
+	}
 )
+
+type stopConfirm struct {
+	project  string
+	isGroup  bool
+	sessions []Session
+	pids     []int
+	comms    []string
+	shared   int
+	noPID    int
+}
+
+func (c stopConfirm) prompt() string {
+	var base string
+	if c.isGroup {
+		total := len(c.sessions) + c.noPID
+		if c.noPID > 0 {
+			base = fmt.Sprintf("Stop %d/%d sessions in %s (%d no PID)", len(c.sessions), total, c.project, c.noPID)
+		} else {
+			base = fmt.Sprintf("Stop %d sessions in %s", len(c.sessions), c.project)
+		}
+	} else {
+		pid := c.pids[0]
+		if comm := c.comms[0]; comm != "" {
+			base = fmt.Sprintf("Stop %s (%s, pid %d)", c.project, comm, pid)
+		} else {
+			base = fmt.Sprintf("Stop %s (pid %d)", c.project, pid)
+		}
+	}
+	if c.shared == 1 {
+		base += " — shared with 1 other session"
+	} else if c.shared > 1 {
+		base += fmt.Sprintf(" — shared with %d other sessions", c.shared)
+	}
+	return base + "? [y/N]"
+}
 
 type model struct {
 	sessions  []Session
@@ -70,6 +111,8 @@ type model struct {
 	width     int
 	height    int
 	msg       string
+	msgErr    bool
+	confirm   *stopConfirm
 	cfg       config
 	lastLoad  time.Time // reload is slower than the redraw, see Update
 	lastFocus time.Time
@@ -143,6 +186,7 @@ func (m *model) cycleSound() {
 func (m *model) save() {
 	if err := saveConfig(m.cfg); err != nil {
 		m.msg = "could not save config: " + err.Error()
+		m.msgErr = true
 	}
 }
 
@@ -253,10 +297,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case jumpMsg:
 		m.msg = string(msg)
+		m.msgErr = m.msg != ""
+	case stopMsg:
+		m.msg, m.msgErr = msg.text, msg.err
+		return m, reload
 	case tea.MouseMsg:
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if m.confirm != nil {
+				m.confirm = nil
+				m.msg, m.msgErr = "", false
+				return m, nil
+			}
 			if msg.Y == m.settingsRow() {
-				m.msg = ""
+				m.msg, m.msgErr = "", false
 				iStart, iEnd, sStart, sEnd := m.settingsHitRanges()
 				switch {
 				case msg.X >= iStart && msg.X < iEnd:
@@ -270,13 +323,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			rs := m.rows()
 			vis := m.maxVisibleRows(len(rs))
 			if idx := msg.Y - headerLines; idx >= 0 && idx < vis && m.top+idx < len(rs) {
-				m.msg = ""
+				m.msg, m.msgErr = "", false
 				m.cursor = m.top + idx
 				return m.activate()
 			}
 		}
 	case tea.KeyMsg:
-		m.msg = ""
+		if m.confirm != nil {
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "y", "Y":
+				c := *m.confirm
+				m.confirm = nil
+				m.msg, m.msgErr = "stopping "+c.project+"…", false
+				return m, stopCmd(c)
+			default:
+				m.confirm = nil
+				m.msg, m.msgErr = "", false
+				return m, nil
+			}
+		}
+		m.msg, m.msgErr = "", false
 		rs := m.rows()
 		switch msg.String() {
 		case "q", "ctrl+c":
@@ -311,6 +379,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "enter", " ":
 			return m.activate()
+		case "x":
+			return m.prepareStop()
 		case "n":
 			m.cycleIdle()
 		case "s":
@@ -519,8 +589,15 @@ func (m model) renderRow(rs []row, i, pw, w int, now int64) string {
 func (m model) renderDetails(rs []row, w int) (string, string) {
 	innerW := max(1, w-4)
 	if len(rs) == 0 || m.cursor >= len(rs) {
+		if m.confirm != nil {
+			return "", "  " + stateStyle["blocked"].Render(fitText(m.confirm.prompt(), innerW))
+		}
 		if m.msg != "" {
-			return "", "  " + stateStyle["blocked"].Render(fitText(m.msg, innerW))
+			st := dim
+			if m.msgErr {
+				st = stateStyle["blocked"]
+			}
+			return "", "  " + st.Render(fitText(m.msg, innerW))
 		}
 		return "", ""
 	}
@@ -536,8 +613,14 @@ func (m model) renderDetails(rs []row, w int) (string, string) {
 
 	var d2 string
 	switch {
+	case m.confirm != nil:
+		d2 = "  " + stateStyle["blocked"].Render(fitText(m.confirm.prompt(), innerW))
 	case m.msg != "":
-		d2 = "  " + stateStyle["blocked"].Render(fitText(m.msg, innerW))
+		st := dim
+		if m.msgErr {
+			st = stateStyle["blocked"]
+		}
+		d2 = "  " + st.Render(fitText(m.msg, innerW))
 	case r.n > 1:
 		action := "→ or ↵ to expand"
 		if m.open[r.project] {
@@ -559,8 +642,9 @@ func (m model) renderSettings(w int) string {
 	left := "  " + dim.Render("idle: ") + m.cfg.Idle + dim.Render(" · sound: ") + m.cfg.Sound
 	leftW := lipgloss.Width(left)
 	for _, hint := range []string{
-		"↑↓ move · ↵ jump · ←→ fold · n/s notify · q quit",
-		"↑↓ · ↵ · ←→ · n/s · q",
+		"↑↓ move · ↵ jump · ←→ fold · x stop · n/s notify · q quit",
+		"↑↓ · ↵ jump · ←→ fold · x stop · n/s · q",
+		"↑↓ · ↵ · ←→ · x · n/s · q",
 	} {
 		if leftW+2+lipgloss.Width(hint)+2 <= w {
 			gap := w - leftW - lipgloss.Width(hint) - 2
@@ -780,3 +864,212 @@ const iTermFocus = `on run argv
   return "gone"
 end run
 `
+
+var (
+	pidAliveFn    = pidAlive
+	procCommFn    = procComm
+	stopProcessFn = stopProcess
+	stopGrace     = 2 * time.Second
+	stopPoll      = 100 * time.Millisecond
+)
+
+var protectedProcs = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "fish": true,
+	"tmux": true, "screen": true, "login": true, "launchd": true,
+	"iterm2": true, "ghostty": true, "terminal": true,
+	"wezterm-gui": true, "alacritty": true, "kitty": true,
+	"code": true, "electron": true,
+}
+
+func procComm(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	out, err := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(out))
+	if line == "" {
+		return ""
+	}
+	return filepath.Base(strings.TrimPrefix(line, "-"))
+}
+
+func isProtectedProc(pid int, comm string) bool {
+	if pid <= 1 || pid == os.Getpid() || pid == os.Getppid() {
+		return true
+	}
+	return protectedProcs[strings.ToLower(comm)]
+}
+
+// prepareStop builds a confirmation prompt for stopping the selected session
+// or all sessions in a selected project group.
+func (m model) prepareStop() (tea.Model, tea.Cmd) {
+	rs := m.rows()
+	if len(rs) == 0 || m.cursor >= len(rs) {
+		return m, nil
+	}
+	r := rs[m.cursor]
+	m.sel = r.key
+
+	var targets []Session
+	if r.n > 1 {
+		for _, s := range m.sessions {
+			if s.Project() == r.project {
+				targets = append(targets, s)
+			}
+		}
+	} else {
+		targets = []Session{r.s}
+	}
+
+	targetSIDs := map[string]bool{}
+	for _, s := range targets {
+		targetSIDs[s.SID] = true
+	}
+
+	seenPID := map[int]bool{}
+	var (
+		liveTargets []Session
+		deadTargets []Session
+		pids        []int
+		comms       []string
+		noPID       int
+		blockedMsg  string
+	)
+	for _, s := range targets {
+		if s.PID == 0 {
+			noPID++
+			continue
+		}
+		if !pidAliveFn(s.PID) {
+			deadTargets = append(deadTargets, s)
+			continue
+		}
+		comm := procCommFn(s.PID)
+		if isProtectedProc(s.PID, comm) {
+			if blockedMsg == "" {
+				name := comm
+				if name == "" {
+					name = "protected process"
+				}
+				blockedMsg = fmt.Sprintf("refusing to stop %s (pid %d)", name, s.PID)
+			}
+			continue
+		}
+		liveTargets = append(liveTargets, s)
+		if !seenPID[s.PID] {
+			seenPID[s.PID] = true
+			pids = append(pids, s.PID)
+			comms = append(comms, comm)
+		}
+	}
+
+	if len(pids) == 0 {
+		if blockedMsg != "" {
+			m.msg, m.msgErr = blockedMsg, true
+			return m, nil
+		}
+		if len(deadTargets) > 0 && noPID == 0 {
+			now := time.Now().Unix()
+			for _, s := range deadTargets {
+				appendEvent(Event{TS: now, Ev: "SessionEnd", SID: s.SID})
+			}
+			m.msg, m.msgErr = r.project+": already stopped", false
+			return m, reload
+		}
+		m.msg, m.msgErr = r.project+": no PID known for session", true
+		return m, nil
+	}
+
+	shared := 0
+	for _, s := range m.sessions {
+		if !targetSIDs[s.SID] && seenPID[s.PID] {
+			shared++
+		}
+	}
+
+	m.confirm = &stopConfirm{
+		project:  r.project,
+		isGroup:  r.n > 1,
+		sessions: append(liveTargets, deadTargets...),
+		pids:     pids,
+		comms:    comms,
+		shared:   shared,
+		noPID:    noPID,
+	}
+	return m, nil
+}
+
+func stopCmd(c stopConfirm) tea.Cmd {
+	return func() tea.Msg {
+		pidErr := map[int]error{}
+		var problems []string
+		for _, pid := range c.pids {
+			if err := stopProcessFn(pid); err != nil {
+				pidErr[pid] = err
+				problems = append(problems, fmt.Sprintf("pid %d: %v", pid, err))
+			}
+		}
+		now := time.Now().Unix()
+		stopped := 0
+		for _, s := range c.sessions {
+			if pidErr[s.PID] == nil {
+				appendEvent(Event{TS: now, Ev: "SessionEnd", SID: s.SID})
+				stopped++
+			}
+		}
+		if len(problems) > 0 {
+			return stopMsg{text: c.project + ": " + strings.Join(problems, "; "), err: true}
+		}
+		if c.isGroup {
+			return stopMsg{text: fmt.Sprintf("stopped %d sessions in %s", stopped, c.project)}
+		}
+		return stopMsg{text: "stopped " + c.project}
+	}
+}
+
+// stopProcess sends SIGTERM, waits up to stopGrace for a clean exit, and
+// escalates to SIGKILL if the process does not exit.
+func stopProcess(pid int) error {
+	if !pidAliveFn(pid) {
+		return nil
+	}
+	if comm := procCommFn(pid); isProtectedProc(pid, comm) {
+		if comm == "" {
+			comm = "protected process"
+		}
+		return fmt.Errorf("refusing to stop %s (pid %d)", comm, pid)
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	deadline := time.Now().Add(stopGrace)
+	for time.Now().Before(deadline) {
+		if !pidAliveFn(pid) {
+			return nil
+		}
+		time.Sleep(stopPoll)
+	}
+	if !pidAliveFn(pid) {
+		return nil
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	killDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(killDeadline) {
+		if !pidAliveFn(pid) {
+			return nil
+		}
+		time.Sleep(stopPoll)
+	}
+	if pidAliveFn(pid) {
+		return fmt.Errorf("pid %d did not exit", pid)
+	}
+	return nil
+}

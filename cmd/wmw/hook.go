@@ -77,7 +77,7 @@ func handleClaudeHook(in hookInput) {
 	if in.SID == "" || in.AgentID != "" { // subagents ride on the parent's row
 		return
 	}
-	e := Event{TS: time.Now().Unix(), Ev: in.Event, SID: in.SID, CWD: in.CWD, Path: in.Path}
+	e := Event{TS: time.Now().Unix(), Ev: in.Event, SID: in.SID, PID: agentPID(os.Getppid()), CWD: in.CWD, Path: in.Path}
 	fillTerminal(&e)
 	switch in.Event {
 	case "UserPromptSubmit":
@@ -102,6 +102,11 @@ func handleAgyHook(in hookInput) {
 		return
 	}
 	if in.ConversationID == "" {
+		return
+	}
+	// Hook subprocesses don't always inherit ANTIGRAVITY_ROOT_CONVERSATION_ID,
+	// so also detect subagents from their transcript.
+	if sub, _ := agySubagentTranscript(in.TranscriptPath); sub {
 		return
 	}
 	cwd := in.CWD

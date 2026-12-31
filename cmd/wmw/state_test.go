@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -509,5 +511,532 @@ func TestFormatAge(t *testing.T) {
 		if got := formatAge(tc.updated, now); got != tc.want {
 			t.Errorf("formatAge(%d) = %q, want %q", tc.updated, got, tc.want)
 		}
+	}
+}
+
+func TestTUIStopSessionAndGroup(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	origAlive, origComm, origStop := pidAliveFn, procCommFn, stopProcessFn
+	t.Cleanup(func() {
+		pidAliveFn, procCommFn, stopProcessFn = origAlive, origComm, origStop
+	})
+
+	alive := map[int]bool{101: true, 102: true, 201: true, 301: true, 401: true}
+	comms := map[int]string{101: "claude", 102: "agy", 201: "agy", 301: "zsh", 401: "claude"}
+	var stoppedPIDs []int
+
+	pidAliveFn = func(pid int) bool { return alive[pid] }
+	procCommFn = func(pid int) string { return comms[pid] }
+	stopProcessFn = func(pid int) error {
+		stoppedPIDs = append(stoppedPIDs, pid)
+		alive[pid] = false
+		return nil
+	}
+
+	now := time.Now().Unix()
+	for _, e := range []Event{
+		{TS: now, Ev: "UserPromptSubmit", SID: "s-solo", CWD: "/r/solo", PID: 401, Text: "task"},
+		{TS: now, Ev: "UserPromptSubmit", SID: "g-1", CWD: "/r/luna", PID: 101, Text: "a"},
+		{TS: now, Ev: "UserPromptSubmit", SID: "g-2", CWD: "/r/luna", PID: 102, Text: "b"},
+		{TS: now, Ev: "UserPromptSubmit", SID: "sh-1", CWD: "/r/shared-a", Agent: "agy", PID: 201, Text: "x"},
+		{TS: now, Ev: "UserPromptSubmit", SID: "sh-2", CWD: "/r/shared-b", Agent: "agy", PID: 201, Text: "y"},
+	} {
+		appendEvent(e)
+	}
+
+	m := model{
+		width:  100,
+		height: 20,
+		open:   map[string]bool{},
+		cfg:    config{Idle: "both", Sound: "Glass"},
+		sessions: []Session{
+			{SID: "g-1", CWD: "/r/luna", PID: 101, State: "blocked", Updated: now},
+			{SID: "g-2", CWD: "/r/luna", PID: 102, State: "working", Updated: now},
+			{SID: "s-solo", CWD: "/r/solo", PID: 401, State: "working", Updated: now},
+			{SID: "sh-1", CWD: "/r/shared-a", Agent: "agy", PID: 201, State: "idle", Updated: now},
+			{SID: "sh-2", CWD: "/r/shared-b", Agent: "agy", PID: 201, State: "idle", Updated: now},
+			{SID: "nopid", CWD: "/r/nopid", PID: 0, State: "idle", Updated: now},
+			{SID: "prot", CWD: "/r/prot", PID: 301, State: "idle", Updated: now},
+			{SID: "dead", CWD: "/r/dead", PID: 999, State: "idle", Updated: now},
+		},
+	}
+
+	// 1. Collapsed group header: 'x' prompts, 'n' cancels.
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(model)
+	if m.confirm == nil || !strings.Contains(m.View(), "Stop 2 sessions in luna? [y/N]") {
+		t.Fatalf("expected group confirmation prompt, confirm=%+v\n%s", m.confirm, m.View())
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m = next.(model)
+	if m.confirm != nil {
+		t.Fatal("expected 'n' to cancel confirmation")
+	}
+
+	// 2. Confirm group stop with 'y': stops both PIDs and writes SessionEnd events.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(model)
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = next.(model)
+	if m.confirm != nil || cmd == nil {
+		t.Fatalf("expected 'y' to start stopCmd, confirm=%+v cmd=%v", m.confirm, cmd)
+	}
+	msg := cmd()
+	sm, ok := msg.(stopMsg)
+	if !ok || sm.err || sm.text != "stopped 2 sessions in luna" {
+		t.Fatalf("unexpected stopMsg: %+v", msg)
+	}
+	if !slices.Equal(stoppedPIDs, []int{101, 102}) {
+		t.Fatalf("stoppedPIDs = %v, want [101 102]", stoppedPIDs)
+	}
+	evs, _ := readEvents()
+	for _, s := range fold(evs, now+1) {
+		if s.SID == "g-1" || s.SID == "g-2" {
+			t.Errorf("expected %s to have SessionEnd recorded", s.SID)
+		}
+	}
+
+	// 3. Single session stop prompt shows comm & pid, and mouse click cancels it.
+	m.cursor = 1 // s-solo
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(model)
+	if m.confirm == nil || !strings.Contains(m.confirm.prompt(), "Stop solo (claude, pid 401)? [y/N]") {
+		t.Fatalf("unexpected solo prompt: %+v", m.confirm)
+	}
+	next, _ = m.Update(tea.MouseMsg{X: 5, Y: headerLines, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	m = next.(model)
+	if m.confirm != nil {
+		t.Fatal("expected mouse click to cancel confirmation")
+	}
+
+	// 4. Shared PID warns about other sessions sharing the PID.
+	m.cursor = 2 // sh-1
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(model)
+	if m.confirm == nil || !strings.Contains(m.confirm.prompt(), "shared with 1 other session") {
+		t.Fatalf("expected shared PID warning, got %+v", m.confirm)
+	}
+	m.confirm = nil
+
+	// 5. Missing PID reports an error without entering confirmation.
+	m.cursor = 4 // nopid
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(model)
+	if m.confirm != nil || !m.msgErr || !strings.Contains(m.msg, "no PID known") {
+		t.Fatalf("expected no-PID error, confirm=%+v msg=%q err=%v", m.confirm, m.msg, m.msgErr)
+	}
+
+	// 6. Protected process (zsh) is refused.
+	m.cursor = 5 // prot
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(model)
+	if m.confirm != nil || !m.msgErr || !strings.Contains(m.msg, "refusing to stop zsh") {
+		t.Fatalf("expected protected process refusal, confirm=%+v msg=%q err=%v", m.confirm, m.msg, m.msgErr)
+	}
+
+	// 7. Already-dead PID cleans up with SessionEnd immediately.
+	appendEvent(Event{TS: now, Ev: "UserPromptSubmit", SID: "dead", CWD: "/r/dead", PID: 999, Text: "gone"})
+	m.cursor = 6 // dead
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = next.(model)
+	if m.confirm != nil || m.msgErr || !strings.Contains(m.msg, "already stopped") || cmd == nil {
+		t.Fatalf("expected already-stopped cleanup, confirm=%+v msg=%q err=%v", m.confirm, m.msg, m.msgErr)
+	}
+	evs, _ = readEvents()
+	for _, s := range fold(evs, now+1) {
+		if s.SID == "dead" {
+			t.Error("expected dead session to be ended in events.jsonl")
+		}
+	}
+}
+
+func TestStopProcessRealAndEscalation(t *testing.T) {
+	origGrace, origPoll := stopGrace, stopPoll
+	stopGrace = 250 * time.Millisecond
+	stopPoll = 25 * time.Millisecond
+	t.Cleanup(func() {
+		stopGrace, stopPoll = origGrace, origPoll
+	})
+
+	// Clean SIGTERM exit.
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	if err := stopProcess(cmd.Process.Pid); err != nil {
+		t.Fatalf("stopProcess(sleep) failed: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sleep process did not exit after stopProcess")
+	}
+
+	// SIGTERM ignored -> escalates to SIGKILL.
+	if perl, err := exec.LookPath("perl"); err == nil {
+		ign := exec.Command(perl, "-e", `$SIG{TERM}="IGNORE"; $|=1; print "ready\n"; sleep 60`)
+		stdout, err := ign.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ign.Start(); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 6)
+		stdout.Read(buf) // wait until SIGTERM trap is installed
+		ignDone := make(chan error, 1)
+		go func() { ignDone <- ign.Wait() }()
+
+		if err := stopProcess(ign.Process.Pid); err != nil {
+			t.Fatalf("stopProcess(ignore SIGTERM) failed: %v", err)
+		}
+		select {
+		case <-ignDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SIGTERM-ignoring process did not exit after SIGKILL escalation")
+		}
+	}
+}
+
+func TestClaudeFallbackPIDLiveness(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", home)
+	now := time.Now().Unix()
+
+	appendEvent(Event{TS: now - 10, Ev: "UserPromptSubmit", SID: "alive-fb", PID: os.Getpid(), CWD: "/r/a", Text: "live"})
+	appendEvent(Event{TS: now - 10, Ev: "UserPromptSubmit", SID: "dead-fb", PID: 999999, CWD: "/r/d", Text: "dead"})
+
+	ss, err := liveSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ss) != 1 || ss[0].SID != "alive-fb" || ss[0].PID != os.Getpid() {
+		t.Fatalf("liveSessions fallback PID = %+v, want only alive-fb", ss)
+	}
+}
+
+func TestAgySubagentTranscript(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	subMsg := write("sub-msg.jsonl", `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T10:30:31Z sender=parent-1 priority=HIGH content=Audit repo\n</SYSTEM_MESSAGE>"}`+"\n")
+	if sub, known := agySubagentTranscript(subMsg); !sub || !known {
+		t.Errorf("sub-msg: got (%v, %v), want (true, true)", sub, known)
+	}
+
+	subNoUser := write("sub-nouser.jsonl", "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"internal task\"}\n{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"working\"}\n")
+	if sub, known := agySubagentTranscript(subNoUser); !sub || !known {
+		t.Errorf("sub-nouser: got (%v, %v), want (true, true)", sub, known)
+	}
+
+	// Parent session starts with USER_INPUT and later receives a subagent reply SYSTEM_MESSAGE.
+	parent := write("parent.jsonl", "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nimprove console\\n</USER_REQUEST>\"}\n{\"step_index\":1,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[Message] sender=sub-1 content=done\"}\n")
+	if sub, known := agySubagentTranscript(parent); sub || !known {
+		t.Errorf("parent: got (%v, %v), want (false, true)", sub, known)
+	}
+
+	// Normal session with a SessionStart-injected SYSTEM_MESSAGE before USER_INPUT.
+	withHookMsg := write("hook-msg.jsonl", "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Welcome!\"}\n{\"step_index\":1,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"hello\"}\n")
+	if sub, known := agySubagentTranscript(withHookMsg); sub || !known {
+		t.Errorf("hook-msg: got (%v, %v), want (false, true)", sub, known)
+	}
+
+	// Missing or empty transcript is not yet decisive.
+	if sub, known := agySubagentTranscript(filepath.Join(dir, "missing.jsonl")); sub || known {
+		t.Errorf("missing: got (%v, %v), want (false, false)", sub, known)
+	}
+	empty := write("empty.jsonl", "")
+	if sub, known := agySubagentTranscript(empty); sub || known {
+		t.Errorf("empty: got (%v, %v), want (false, false)", sub, known)
+	}
+}
+
+func TestAgySubagentFilteredInHookAndLiveSessions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", home)
+	// Simulate hook subprocess where ANTIGRAVITY_ROOT_CONVERSATION_ID is unset.
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "")
+	t.Setenv("TERM_PROGRAM", "")
+
+	parentTP := filepath.Join(home, "parent.jsonl")
+	subTP := filepath.Join(home, "sub.jsonl")
+	os.WriteFile(parentTP, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nparent prompt\n</USER_REQUEST>"}`+"\n"), 0o600)
+	os.WriteFile(subTP, []byte(`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-30T10:30:31Z sender=parent-conv content=audit\n</SYSTEM_MESSAGE>"}`+"\n"), 0o600)
+
+	// Subagent hook calls must emit {} and write no events.
+	for _, payload := range []string{
+		`{"hookEventName":"SessionStart","conversationId":"sub-conv","cwd":"/r/app","transcriptPath":` + strconv.Quote(subTP) + `}`,
+		`{"hookEventName":"PreInvocation","conversationId":"sub-conv","cwd":"/r/app","invocationNum":0,"transcriptPath":` + strconv.Quote(subTP) + `}`,
+		`{"hookEventName":"Stop","conversationId":"sub-conv","cwd":"/r/app","terminationReason":"NO_TOOL_CALL","transcriptPath":` + strconv.Quote(subTP) + `}`,
+	} {
+		var out bytes.Buffer
+		handleHook([]string{"agy"}, strings.NewReader(payload), &out)
+		if out.String() != "{}\n" {
+			t.Fatalf("agy subagent stdout = %q, want {}\n", out.String())
+		}
+	}
+	evs, err := readEvents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("expected subagent hooks to write no events, got %+v", evs)
+	}
+
+	// Even if a subagent's SessionStart was logged before its transcript existed,
+	// liveSessions must filter it out while keeping the parent sharing the same PID.
+	now := time.Now().Unix()
+	pid := os.Getpid()
+	appendEvent(Event{TS: now - 10, Ev: "UserPromptSubmit", SID: "parent-conv", Agent: "agy", PID: pid, CWD: "/r/app", Path: parentTP, Text: "parent prompt"})
+	appendEvent(Event{TS: now - 5, Ev: "SessionStart", SID: "sub-leaked", Agent: "agy", PID: pid, CWD: "/r/app", Path: subTP})
+
+	ss, err := liveSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ss) != 1 || ss[0].SID != "parent-conv" || ss[0].Title != "parent prompt" {
+		t.Fatalf("liveSessions = %+v, want only parent-conv", ss)
+	}
+}
+
+func TestClaudeRegistryDiscovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", home)
+	t.Setenv("TERM_PROGRAM", "ghostty")
+
+	origScan, origTTY := scanAgyFn, ttyOfFn
+	scanAgyFn = func() []discoveredAgy { return nil }
+	ttyOfFn = func(pid int) string { return "/dev/ttys042" }
+	t.Cleanup(func() {
+		scanAgyFn, ttyOfFn = origScan, origTTY
+	})
+
+	os.MkdirAll(filepath.Join(home, ".claude", "sessions"), 0o700)
+	now := time.Now().Unix()
+	me := os.Getpid()
+
+	// Write a transcript for "disc-busy" so title comes from the transcript.
+	projDir := filepath.Join(home, ".claude", "projects", "-repos-app-one")
+	os.MkdirAll(projDir, 0o700)
+	os.WriteFile(filepath.Join(projDir, "disc-busy.jsonl"),
+		[]byte(`{"type":"ai-title","aiTitle":"Fix billing race","sessionId":"disc-busy"}`+"\n"), 0o600)
+
+	writeReg := func(file string, m map[string]any) {
+		b, _ := json.Marshal(m)
+		if err := os.WriteFile(filepath.Join(home, ".claude", "sessions", file), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeReg("1.json", map[string]any{
+		"sessionId": "disc-busy", "pid": me, "cwd": "/repos/app.one",
+		"status": "busy", "statusUpdatedAt": (now - 5) * 1000,
+	})
+	writeReg("2.json", map[string]any{
+		"sessionId": "disc-idle", "pid": me, "cwd": "/repos/app_two",
+		"name": "Named idle session", "status": "idle", "updatedAt": (now - 20) * 1000,
+	})
+	writeReg("3.json", map[string]any{
+		"sessionId": "disc-dead", "pid": 999999, "cwd": "/repos/dead",
+		"status": "idle", "statusUpdatedAt": now * 1000,
+	})
+	writeReg("4.json", map[string]any{
+		"sessionId": "stale-live", "pid": me, "cwd": "/repos/old",
+		"status": "idle", "statusUpdatedAt": (now - 36000) * 1000,
+	})
+
+	// Stale (>6h) session in events.jsonl with tmux Pane; must stay alive via registry.
+	appendEvent(Event{TS: now - 36000, Ev: "Stop", SID: "stale-live", CWD: "/repos/old", Pane: "%7", Text: "long ago"})
+	// Standalone Seen for a discovered session must not materialize a blank ghost session.
+	appendEvent(Event{TS: now, Ev: "Seen", SID: "disc-idle"})
+	appendEvent(Event{TS: now, Ev: "Seen", SID: "ghost-only"})
+
+	ss, err := liveSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySID := map[string]Session{}
+	for _, s := range ss {
+		bySID[s.SID] = s
+	}
+	if len(bySID) != 3 {
+		t.Fatalf("got %d sessions (%+v), want 3", len(bySID), ss)
+	}
+	if s := bySID["disc-busy"]; s.State != "working" || s.Title != "Fix billing race" || s.Ghostty != "/dev/ttys042" || s.Agent != "claude" {
+		t.Errorf("disc-busy mismatch: %+v", s)
+	}
+	if s := bySID["disc-idle"]; s.State != "idle" || s.Title != "Named idle session" || s.CWD != "/repos/app_two" || s.Ghostty != "/dev/ttys042" {
+		t.Errorf("disc-idle mismatch: %+v", s)
+	}
+	if s := bySID["stale-live"]; s.State != "idle" || s.Pane != "%7" || s.Ghostty != "" {
+		t.Errorf("stale-live should keep hook metadata and not overwrite tmux with Ghostty: %+v", s)
+	}
+
+	// Non-ghostty terminals must not populate Ghostty on discovered sessions.
+	t.Setenv("TERM_PROGRAM", "iTerm.app")
+	ss, err = liveSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range ss {
+		if s.Ghostty != "" {
+			t.Errorf("unexpected Ghostty %q on %s when TERM_PROGRAM=iTerm.app", s.Ghostty, s.SID)
+		}
+	}
+}
+
+func TestParseAgyPSAndLsof(t *testing.T) {
+	psOut := []byte(`  101 ttys010  agy
+  102 ttys011  /opt/homebrew/bin/agy
+  103 ??       -agy
+  104 ttys012  /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+  105 ttys013  claude
+`)
+	ttys := parseAgyPS(psOut)
+	wantTTYs := map[int]string{101: "/dev/ttys010", 102: "/dev/ttys011", 103: ""}
+	if len(ttys) != len(wantTTYs) {
+		t.Fatalf("parseAgyPS got %v, want %v", ttys, wantTTYs)
+	}
+	for pid, want := range wantTTYs {
+		if ttys[pid] != want {
+			t.Errorf("pid %d tty = %q, want %q", pid, ttys[pid], want)
+		}
+	}
+
+	home := t.TempDir()
+	appDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	logsDir1 := filepath.Join(appDir, "brain", "conv-compact", ".system_generated", "logs")
+	logsDir2 := filepath.Join(appDir, "brain", "conv-full", ".system_generated", "logs")
+	os.MkdirAll(logsDir1, 0o700)
+	os.MkdirAll(logsDir2, 0o700)
+	tp1 := filepath.Join(logsDir1, "transcript.jsonl")
+	tp2 := filepath.Join(logsDir2, "transcript_full.jsonl")
+	os.WriteFile(tp1, []byte("{}\n"), 0o600)
+	os.WriteFile(tp2, []byte("{}\n"), 0o600)
+
+	lsofOut := strings.Join([]string{
+		"p101",
+		"fcwd",
+		"n/repos/alpha",
+		"f12",
+		"n" + filepath.Join(appDir, "presence", "conv-compact.lock"),
+		"f13",
+		"n" + filepath.Join(appDir, "presence", "conv-compact.lock"), // duplicate fd
+		"p102",
+		"fcwd",
+		"n/repos/beta",
+		"f12",
+		"n" + filepath.Join(appDir, "presence", "conv-full.lock"),
+		"p103",
+		"fcwd",
+		"n/repos/fresh",
+		"f9",
+		"n" + filepath.Join(appDir, "config.json"), // matches $HOME/.gemini/, no lock yet
+		"p104",
+		"fcwd",
+		"n/repos/other-home",
+		"f12",
+		"n/other/home/.gemini/antigravity-cli/presence/foreign.lock", // different $HOME: ignored
+	}, "\n") + "\n"
+
+	geminiPrefix := filepath.Join(home, ".gemini") + string(filepath.Separator)
+	disc := parseAgyLsof([]byte(lsofOut), ttys, geminiPrefix)
+	if len(disc) != 3 {
+		t.Fatalf("parseAgyLsof got %d entries (%+v), want 3", len(disc), disc)
+	}
+	if disc[0].PID != 101 || disc[0].SID != "conv-compact" || disc[0].CWD != "/repos/alpha" || disc[0].TTY != "/dev/ttys010" || disc[0].Path != tp1 || disc[0].Updated == 0 {
+		t.Errorf("disc[0] mismatch: %+v", disc[0])
+	}
+	if disc[1].PID != 102 || disc[1].SID != "conv-full" || disc[1].Path != tp2 || disc[1].TTY != "/dev/ttys011" {
+		t.Errorf("disc[1] mismatch: %+v", disc[1])
+	}
+	if disc[2].PID != 103 || disc[2].SID != "" || disc[2].CWD != "/repos/fresh" || disc[2].TTY != "" {
+		t.Errorf("disc[2] mismatch: %+v", disc[2])
+	}
+}
+
+func TestAgyDiscoveryInLiveSessions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", home)
+	t.Setenv("TERM_PROGRAM", "ghostty")
+
+	dir := t.TempDir()
+	writeTP := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	discTP := writeTP("disc.jsonl", `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nscan active agy\n</USER_REQUEST>"}`+"\n")
+	subTP := writeTP("sub.jsonl", `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=disc-agy content=worker"}`+"\n")
+	newTP := writeTP("new.jsonl", `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nafter slash new\n</USER_REQUEST>"}`+"\n")
+	staleTP := writeTP("stale.jsonl", `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\novernight session\n</USER_REQUEST>"}`+"\n")
+
+	now := time.Now().Unix()
+	me := os.Getpid()
+
+	// Hook-tracked session whose process switched to conv-new (/new): conv-old should drop.
+	appendEvent(Event{TS: now - 100, Ev: "Stop", SID: "conv-old", Agent: "agy", PID: me, CWD: "/repos/switched", Text: "old"})
+	// Stale (>6h) hook-tracked session still holding its presence lock: should stay alive.
+	appendEvent(Event{TS: now - 36000, Ev: "Stop", SID: "conv-stale-agy", Agent: "agy", PID: me, CWD: "/repos/stale", Path: staleTP})
+
+	origScan := scanAgyFn
+	scanAgyFn = func() []discoveredAgy {
+		return []discoveredAgy{
+			{PID: me, SID: "disc-agy", CWD: "/repos/disc", TTY: "/dev/ttys020", Path: discTP, Updated: now - 30},
+			{PID: me, SID: "disc-sub", CWD: "/repos/disc", TTY: "/dev/ttys020", Path: subTP, Updated: now - 25},
+			{PID: me, SID: "conv-new", CWD: "/repos/switched", TTY: "/dev/ttys021", Path: newTP, Updated: now - 10},
+			{PID: me, SID: "conv-stale-agy", CWD: "/repos/stale", TTY: "/dev/ttys022", Path: staleTP, Updated: now - 36000},
+			{PID: me, SID: "", CWD: "/repos/dup-lockless", TTY: "/dev/ttys020"},      // same PID already tracked -> deduped
+			{PID: 55555, SID: "", CWD: "/repos/brand-new", TTY: "/dev/ttys023"},     // fresh PID with no lock yet
+		}
+	}
+	t.Cleanup(func() { scanAgyFn = origScan })
+
+	ss, err := liveSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySID := map[string]Session{}
+	for _, s := range ss {
+		bySID[s.SID] = s
+	}
+	if _, ok := bySID["disc-sub"]; ok {
+		t.Errorf("subagent disc-sub should have been skipped: %+v", bySID["disc-sub"])
+	}
+	if _, ok := bySID["conv-old"]; ok {
+		t.Errorf("superseded conv-old should have been dropped when PID locked conv-new: %+v", bySID["conv-old"])
+	}
+	if _, ok := bySID["agy-pid-"+strconv.Itoa(me)]; ok {
+		t.Errorf("lockless duplicate for already-seen PID should be skipped")
+	}
+	if len(bySID) != 4 {
+		t.Fatalf("got %d sessions (%+v), want 4", len(bySID), ss)
+	}
+	if s := bySID["disc-agy"]; s.Title != "scan active agy" || s.State != "idle" || s.Ghostty != "/dev/ttys020" || s.Updated != now-30 {
+		t.Errorf("disc-agy mismatch: %+v", s)
+	}
+	if s := bySID["conv-new"]; s.Title != "after slash new" || s.Ghostty != "/dev/ttys021" {
+		t.Errorf("conv-new mismatch: %+v", s)
+	}
+	if s := bySID["conv-stale-agy"]; s.Title != "overnight session" || s.Ghostty != "/dev/ttys022" {
+		t.Errorf("conv-stale-agy mismatch: %+v", s)
+	}
+	if s := bySID["agy-pid-55555"]; s.CWD != "/repos/brand-new" || s.State != "idle" || s.Ghostty != "/dev/ttys023" {
+		t.Errorf("agy-pid-55555 mismatch: %+v", s)
 	}
 }
