@@ -30,6 +30,7 @@ Run `wmw` to open the TUI dashboard, or use the script-friendly subcommands:
 - `j` / `k` or `↑` / `↓` — move selection
 - `Enter` / `Space` / click — focus the session's terminal, or toggle a project group
 - `l` / `→` and `h` / `←` — expand / collapse a project group
+- `r` — rename the selected session in `wmw` (submit empty to reset to the automatic title)
 - `x` — stop the selected session or project group (asks `[y/N]` to confirm)
 - `n` / `s` (or click the footer) — cycle idle notification style (`both`, `banner`, `sound`) and notification sound
 - `q` / `Ctrl-C` — quit

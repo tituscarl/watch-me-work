@@ -1040,3 +1040,210 @@ func TestAgyDiscoveryInLiveSessions(t *testing.T) {
 		t.Errorf("agy-pid-55555 mismatch: %+v", s)
 	}
 }
+
+func TestCustomTitlesPersistenceAndLiveSessions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", home)
+
+	origScan := scanAgyFn
+	t.Cleanup(func() { scanAgyFn = origScan })
+
+	dir := t.TempDir()
+	claudeTP := filepath.Join(dir, "claude.jsonl")
+	os.WriteFile(claudeTP, []byte(`{"type":"custom-title","customTitle":"claude original","sessionId":"c-1"}`+"\n"), 0o600)
+	agyTP := filepath.Join(dir, "agy.jsonl")
+	os.WriteFile(agyTP, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nagy original\n</USER_REQUEST>"}`+"\n"), 0o600)
+
+	now := time.Now().Unix()
+	me := os.Getpid()
+	appendEvent(Event{TS: now - 5, Ev: "Stop", SID: "c-1", PID: me, CWD: "/r/claude", Path: claudeTP})
+	scanAgyFn = func() []discoveredAgy {
+		return []discoveredAgy{
+			{PID: me, SID: "a-1", CWD: "/r/agy", Path: agyTP, Updated: now - 3},
+		}
+	}
+
+	if err := setCustomTitle("c-1", "  billing   cleanup \n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := setCustomTitle("a-1", "tui rename"); err != nil {
+		t.Fatal(err)
+	}
+
+	ss, err := liveSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, s := range ss {
+		got[s.SID] = s.Title
+	}
+	if got["c-1"] != "billing cleanup" || got["a-1"] != "tui rename" {
+		t.Fatalf("custom titles not applied: %v", got)
+	}
+
+	// Clearing a custom title restores the automatic title from the transcript.
+	if err := setCustomTitle("c-1", "   "); err != nil {
+		t.Fatal(err)
+	}
+	ss, err = liveSessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range ss {
+		if s.SID == "c-1" && s.Title != "claude original" {
+			t.Errorf("reset c-1 title = %q, want %q", s.Title, "claude original")
+		}
+		if s.SID == "a-1" && s.Title != "tui rename" {
+			t.Errorf("a-1 title changed unexpectedly: %q", s.Title)
+		}
+	}
+}
+
+func TestTUIRenameSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", home)
+
+	origScan := scanAgyFn
+	scanAgyFn = func() []discoveredAgy { return nil }
+	t.Cleanup(func() { scanAgyFn = origScan })
+
+	now := time.Now().Unix()
+	me := os.Getpid()
+	appendEvent(Event{TS: now - 10, Ev: "UserPromptSubmit", SID: "s1", Agent: "agy", PID: me, CWD: "/r/solo", Text: "auto prompt"})
+
+	m := model{
+		width:  90,
+		height: 20,
+		open:   map[string]bool{},
+		cfg:    config{Idle: "both", Sound: "Glass"},
+		sessions: []Session{
+			{SID: "g1", CWD: "/r/luna", Title: "first", State: "blocked", Updated: now},
+			{SID: "g2", CWD: "/r/luna", Title: "second", State: "working", Updated: now - 5},
+			{SID: "s1", Agent: "agy", PID: me, CWD: "/r/solo", Title: "auto prompt", State: "working", Updated: now - 10},
+		},
+	}
+
+	// 1. Pressing 'r' on a collapsed group header hints to expand instead of opening rename mode.
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(model)
+	if m.rename != nil || !strings.Contains(m.msg, "expand group") {
+		t.Fatalf("collapsed group rename: rename=%+v msg=%q", m.rename, m.msg)
+	}
+
+	// Expanded group header hints to select a session.
+	m.open["luna"] = true
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(model)
+	if m.rename != nil || !strings.Contains(m.msg, "select a session") {
+		t.Fatalf("expanded group rename: rename=%+v msg=%q", m.rename, m.msg)
+	}
+
+	// 2. Select solo session, press 'r', edit, and cancel with Esc.
+	m.open["luna"] = false
+	m.cursor = 1 // s1
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(model)
+	if m.rename == nil || m.rename.value() != "auto prompt" {
+		t.Fatalf("expected prefilled rename prompt, got %+v", m.rename)
+	}
+	if !strings.Contains(m.View(), "Rename: ") {
+		t.Fatalf("expected Rename prompt in view:\n%s", m.View())
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(" extra")})
+	m = next.(model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(model)
+	if m.rename != nil {
+		t.Fatal("expected Esc to cancel rename")
+	}
+	if got := loadCustomTitles()["s1"]; got != "" {
+		t.Fatalf("canceled rename should not persist, got %q", got)
+	}
+
+	// 3. Mouse click cancels rename mode.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(model)
+	next, _ = m.Update(tea.MouseMsg{X: 5, Y: headerLines, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	m = next.(model)
+	if m.rename != nil {
+		t.Fatal("expected mouse click to cancel rename")
+	}
+
+	// 4. Rename with Ctrl+U, typing, Space, Left/Backspace, and Enter.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(model)
+	for _, km := range []tea.KeyMsg{
+		{Type: tea.KeyCtrlU},
+		{Type: tea.KeyRunes, Runes: []rune("auth")},
+		{Type: tea.KeySpace},
+		{Type: tea.KeyRunes, Runes: []rune("fixx")},
+		{Type: tea.KeyBackspace},
+	} {
+		next, _ = m.Update(km)
+		m = next.(model)
+	}
+	if m.rename.value() != "auth fix" {
+		t.Fatalf("rename buffer = %q, want %q", m.rename.value(), "auth fix")
+	}
+
+	// Narrow widths with a long input must never wrap any line in rename mode.
+	m.rename.insert([]rune(" — a very long custom session title to test horizontal scrolling"))
+	for _, innerW := range []int{6, 10, 20} {
+		if gotW := lipgloss.Width(m.rename.render(innerW)); gotW > innerW {
+			t.Errorf("rename.render(%d) width = %d > %d", innerW, gotW, innerW)
+		}
+	}
+	for _, w := range []int{30, 40, 55, 80, 100} {
+		m.width = w
+		viewLines := strings.Split(m.View(), "\n")
+		if len(viewLines) != m.height {
+			t.Errorf("rename width %d: got %d lines, want %d", w, len(viewLines), m.height)
+		}
+		for i, ln := range viewLines {
+			if lipgloss.Width(ln) > w {
+				t.Errorf("rename width %d line %d wrapped (%d > %d): %q", w, i, lipgloss.Width(ln), w, ln)
+			}
+		}
+	}
+
+	// Trim back to "auth fix" and confirm with Enter.
+	m.width = 90
+	m.rename.runes = []rune("auth fix")
+	m.rename.pos = len(m.rename.runes)
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	if m.rename != nil || m.msgErr || !strings.Contains(m.msg, "renamed solo") || cmd == nil {
+		t.Fatalf("after Enter: rename=%+v msg=%q err=%v cmd=%v", m.rename, m.msg, m.msgErr, cmd)
+	}
+	if got := loadCustomTitles()["s1"]; got != "auth fix" {
+		t.Fatalf("persisted title = %q, want %q", got, "auth fix")
+	}
+	// Reload message carries the custom title from liveSessions().
+	reloaded := cmd().(sessionsMsg)
+	next, _ = m.Update(reloaded)
+	m = next.(model)
+	if len(m.sessions) != 1 || m.sessions[0].Title != "auth fix" {
+		t.Fatalf("reloaded sessions = %+v, want s1 titled 'auth fix'", m.sessions)
+	}
+
+	// 5. Submitting empty input resets back to the automatic title.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(model)
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m = next.(model)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	if m.rename != nil || m.msgErr || !strings.Contains(m.msg, "reset title") || cmd == nil {
+		t.Fatalf("after reset Enter: rename=%+v msg=%q err=%v cmd=%v", m.rename, m.msg, m.msgErr, cmd)
+	}
+	if got := loadCustomTitles()["s1"]; got != "" {
+		t.Fatalf("expected custom title to be removed, got %q", got)
+	}
+	reloaded = cmd().(sessionsMsg)
+	if len(reloaded) != 1 || reloaded[0].Title != "auto prompt" {
+		t.Fatalf("reloaded after reset = %+v, want 'auto prompt'", reloaded)
+	}
+}

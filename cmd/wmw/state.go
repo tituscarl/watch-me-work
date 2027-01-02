@@ -69,6 +69,87 @@ func statePath(name string) string {
 
 func eventsPath() string { return statePath("events.jsonl") }
 
+func titlesPath() string { return statePath("titles.json") }
+
+func loadCustomTitles() map[string]string {
+	b, err := os.ReadFile(titlesPath())
+	if err != nil {
+		return nil
+	}
+	var m map[string]string
+	if json.Unmarshal(b, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+// setCustomTitle saves a wmw-local title override for sid, or removes it when
+// name is blank so the session falls back to its automatic title.
+func setCustomTitle(sid, name string) error {
+	if sid == "" {
+		return fmt.Errorf("empty session id")
+	}
+	m := loadCustomTitles()
+	if m == nil {
+		m = map[string]string{}
+	}
+	clean := strings.Join(strings.Fields(name), " ")
+	if clean == "" {
+		delete(m, sid)
+	} else {
+		m[sid] = clean
+	}
+	p := titlesPath()
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "titles-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func resolveTitle(s Session, regName string, custom map[string]string) string {
+	if t := strings.Join(strings.Fields(custom[s.SID]), " "); t != "" {
+		return t
+	}
+	if t := title(s); t != "" {
+		return t
+	}
+	if regName != "" {
+		return oneLine(regName, 60)
+	}
+	if s.Prompt != "" {
+		return oneLine(s.Prompt, 60)
+	}
+	return ""
+}
+
 // The TUI leaves its pid here while running; notifications only fire while
 // something is around to look at. A stale file from a crash fails the liveness
 // check, so it needs no cleanup.
@@ -231,6 +312,7 @@ func liveSessions() ([]Session, error) {
 	byID := foldAll(evs)
 	reg := registry()
 	agyDisc := scanAgyFn()
+	customTitles := loadCustomTitles()
 
 	agyBySID := make(map[string]discoveredAgy, len(agyDisc))
 	agyLocksByPID := map[int]map[string]bool{}
@@ -314,13 +396,11 @@ func liveSessions() ([]Session, error) {
 			if isStale && !confirmedLive {
 				continue
 			}
-			s.Title = title(s)
-			if s.Title == "" && known && r.Name != "" {
-				s.Title = oneLine(r.Name, 60)
+			regName := ""
+			if known {
+				regName = r.Name
 			}
-			if s.Title == "" && s.Prompt != "" {
-				s.Title = oneLine(s.Prompt, 60)
-			}
+			s.Title = resolveTitle(s, regName, customTitles)
 			out = append(out, s)
 			seenSID[s.SID] = true
 			if s.PID != 0 {
@@ -329,10 +409,7 @@ func liveSessions() ([]Session, error) {
 			continue
 		}
 
-		s.Title = title(s)
-		if s.Title == "" && s.Prompt != "" {
-			s.Title = oneLine(s.Prompt, 60)
-		}
+		s.Title = resolveTitle(s, "", customTitles)
 		out = append(out, s)
 		seenSID[s.SID] = true
 		if s.PID != 0 {
@@ -371,10 +448,7 @@ func liveSessions() ([]Session, error) {
 			State:   st,
 			Updated: upd,
 		}
-		s.Title = title(s)
-		if s.Title == "" && r.Name != "" {
-			s.Title = oneLine(r.Name, 60)
-		}
+		s.Title = resolveTitle(s, r.Name, customTitles)
 		out = append(out, s)
 		seenSID[s.SID] = true
 		if s.PID != 0 {
@@ -414,7 +488,7 @@ func liveSessions() ([]Session, error) {
 			State:   "idle",
 			Updated: d.Updated,
 		}
-		s.Title = title(s)
+		s.Title = resolveTitle(s, "", customTitles)
 		out = append(out, s)
 		seenSID[s.SID] = true
 		if s.PID != 0 {

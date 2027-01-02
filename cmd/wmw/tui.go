@@ -37,6 +37,7 @@ var (
 	bold   = lipgloss.NewStyle().Bold(true)
 	plain  = lipgloss.NewStyle()
 	unread = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "26", Dark: "75"}).Bold(true)
+	cursor = lipgloss.NewStyle().Reverse(true)
 	barBg  = lipgloss.AdaptiveColor{Light: "254", Dark: "237"} // selected row
 	// braille spinner for working, one frame per 100ms redraw
 	spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -102,6 +103,157 @@ func (c stopConfirm) prompt() string {
 	return base + "? [y/N]"
 }
 
+type renamePrompt struct {
+	sid     string
+	project string
+	runes   []rune
+	pos     int
+}
+
+func (p *renamePrompt) value() string {
+	return strings.Join(strings.Fields(string(p.runes)), " ")
+}
+
+func (p *renamePrompt) insert(rs []rune) {
+	var clean []rune
+	for _, r := range rs {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			clean = append(clean, ' ')
+		case r < 0x20 || r == 0x7f:
+			continue
+		default:
+			clean = append(clean, r)
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+	p.runes = slices.Insert(p.runes, p.pos, clean...)
+	p.pos += len(clean)
+}
+
+func (p *renamePrompt) backspace() {
+	if p.pos <= 0 {
+		return
+	}
+	p.runes = slices.Delete(p.runes, p.pos-1, p.pos)
+	p.pos--
+}
+
+func (p *renamePrompt) deleteAt() {
+	if p.pos >= len(p.runes) {
+		return
+	}
+	p.runes = slices.Delete(p.runes, p.pos, p.pos+1)
+}
+
+func (p *renamePrompt) deleteWord() {
+	i := p.pos
+	for i > 0 && p.runes[i-1] == ' ' {
+		i--
+	}
+	for i > 0 && p.runes[i-1] != ' ' {
+		i--
+	}
+	if i < p.pos {
+		p.runes = slices.Delete(p.runes, i, p.pos)
+		p.pos = i
+	}
+}
+
+func (p *renamePrompt) handleKey(msg tea.KeyMsg) (done, canceled, quit bool) {
+	switch msg.Type {
+	case tea.KeyCtrlC:
+		return false, false, true
+	case tea.KeyEsc:
+		return false, true, false
+	case tea.KeyEnter:
+		return true, false, false
+	case tea.KeyBackspace:
+		p.backspace()
+	case tea.KeyDelete, tea.KeyCtrlD:
+		p.deleteAt()
+	case tea.KeyLeft, tea.KeyCtrlB:
+		if p.pos > 0 {
+			p.pos--
+		}
+	case tea.KeyRight, tea.KeyCtrlF:
+		if p.pos < len(p.runes) {
+			p.pos++
+		}
+	case tea.KeyHome, tea.KeyCtrlA:
+		p.pos = 0
+	case tea.KeyEnd, tea.KeyCtrlE:
+		p.pos = len(p.runes)
+	case tea.KeyCtrlU:
+		p.runes = append([]rune(nil), p.runes[p.pos:]...)
+		p.pos = 0
+	case tea.KeyCtrlK:
+		p.runes = append([]rune(nil), p.runes[:p.pos]...)
+	case tea.KeyCtrlW:
+		p.deleteWord()
+	case tea.KeySpace:
+		p.insert([]rune{' '})
+	case tea.KeyRunes:
+		p.insert(msg.Runes)
+	}
+	return false, false, false
+}
+
+// render draws the inline rename prompt clipped to innerW display cells,
+// scrolling the input window horizontally so the cursor stays visible.
+func (p renamePrompt) render(innerW int) string {
+	const prefix = "Rename: "
+	labelW := lipgloss.Width(prefix)
+	if innerW <= labelW+1 {
+		return unread.Render(fitText("Rename:", innerW))
+	}
+	fieldW := innerW - labelW
+
+	curText := " "
+	if p.pos < len(p.runes) {
+		curText = string(p.runes[p.pos])
+	}
+	curW := lipgloss.Width(curText)
+	if curW > fieldW {
+		return unread.Render(prefix) + cursor.Render(" ")
+	}
+
+	// Keep the cursor visible by advancing start until runes[start:pos] + cursor fit.
+	start := 0
+	beforeW := 0
+	for i := 0; i < p.pos; i++ {
+		beforeW += lipgloss.Width(string(p.runes[i]))
+	}
+	for start < p.pos && beforeW+curW > fieldW {
+		beforeW -= lipgloss.Width(string(p.runes[start]))
+		start++
+	}
+
+	used := beforeW + curW
+	end := min(len(p.runes), p.pos+1)
+	for end < len(p.runes) {
+		rw := lipgloss.Width(string(p.runes[end]))
+		if used+rw > fieldW {
+			break
+		}
+		used += rw
+		end++
+	}
+
+	var b strings.Builder
+	b.WriteString(unread.Render(prefix))
+	if start < p.pos {
+		b.WriteString(string(p.runes[start:p.pos]))
+	}
+	b.WriteString(cursor.Render(curText))
+	if p.pos+1 < end {
+		b.WriteString(string(p.runes[p.pos+1 : end]))
+	}
+	return b.String()
+}
+
 type model struct {
 	sessions  []Session
 	open      map[string]bool // expanded project groups
@@ -113,6 +265,7 @@ type model struct {
 	msg       string
 	msgErr    bool
 	confirm   *stopConfirm
+	rename    *renamePrompt
 	cfg       config
 	lastLoad  time.Time // reload is slower than the redraw, see Update
 	lastFocus time.Time
@@ -303,8 +456,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, reload
 	case tea.MouseMsg:
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
-			if m.confirm != nil {
+			if m.confirm != nil || m.rename != nil {
 				m.confirm = nil
+				m.rename = nil
 				m.msg, m.msgErr = "", false
 				return m, nil
 			}
@@ -329,6 +483,38 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case tea.KeyMsg:
+		if m.rename != nil {
+			done, canceled, quit := m.rename.handleKey(msg)
+			switch {
+			case quit:
+				return m, tea.Quit
+			case canceled:
+				m.rename = nil
+				m.msg, m.msgErr = "", false
+				return m, nil
+			case done:
+				rp := *m.rename
+				m.rename = nil
+				name := rp.value()
+				if err := setCustomTitle(rp.sid, name); err != nil {
+					m.msg, m.msgErr = "could not save title: "+err.Error(), true
+					return m, nil
+				}
+				if name == "" {
+					m.msg, m.msgErr = "reset title for "+rp.project, false
+				} else {
+					m.msg, m.msgErr = "renamed "+rp.project, false
+					for i := range m.sessions {
+						if m.sessions[i].SID == rp.sid {
+							m.sessions[i].Title = name
+						}
+					}
+				}
+				return m, reload
+			default:
+				return m, nil
+			}
+		}
 		if m.confirm != nil {
 			switch msg.String() {
 			case "ctrl+c":
@@ -379,6 +565,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "enter", " ":
 			return m.activate()
+		case "r":
+			return m.prepareRename()
 		case "x":
 			return m.prepareStop()
 		case "n":
@@ -589,6 +777,9 @@ func (m model) renderRow(rs []row, i, pw, w int, now int64) string {
 func (m model) renderDetails(rs []row, w int) (string, string) {
 	innerW := max(1, w-4)
 	if len(rs) == 0 || m.cursor >= len(rs) {
+		if m.rename != nil {
+			return "", "  " + m.rename.render(innerW)
+		}
 		if m.confirm != nil {
 			return "", "  " + stateStyle["blocked"].Render(fitText(m.confirm.prompt(), innerW))
 		}
@@ -613,6 +804,8 @@ func (m model) renderDetails(rs []row, w int) (string, string) {
 
 	var d2 string
 	switch {
+	case m.rename != nil:
+		d2 = "  " + m.rename.render(innerW)
 	case m.confirm != nil:
 		d2 = "  " + stateStyle["blocked"].Render(fitText(m.confirm.prompt(), innerW))
 	case m.msg != "":
@@ -641,11 +834,19 @@ func (m model) renderDetails(rs []row, w int) (string, string) {
 func (m model) renderSettings(w int) string {
 	left := "  " + dim.Render("idle: ") + m.cfg.Idle + dim.Render(" · sound: ") + m.cfg.Sound
 	leftW := lipgloss.Width(left)
-	for _, hint := range []string{
-		"↑↓ move · ↵ jump · ←→ fold · x stop · n/s notify · q quit",
-		"↑↓ · ↵ jump · ←→ fold · x stop · n/s · q",
-		"↑↓ · ↵ · ←→ · x · n/s · q",
-	} {
+	hints := []string{
+		"↑↓ move · ↵ jump · ←→ fold · r rename · x stop · n/s notify · q quit",
+		"↑↓ · ↵ jump · ←→ fold · r · x stop · n/s · q",
+		"↑↓ · ↵ · ←→ · r · x · n/s · q",
+	}
+	if m.rename != nil {
+		hints = []string{
+			"↵ save · esc cancel · ctrl+u clear · empty resets",
+			"↵ save · esc cancel · empty resets",
+			"↵ save · esc cancel",
+		}
+	}
+	for _, hint := range hints {
 		if leftW+2+lipgloss.Width(hint)+2 <= w {
 			gap := w - leftW - lipgloss.Width(hint) - 2
 			return left + strings.Repeat(" ", gap) + dim.Render(hint)
@@ -960,6 +1161,33 @@ func isProtectedProc(pid int, comm string) bool {
 		return true
 	}
 	return protectedProcs[strings.ToLower(comm)]
+}
+
+// prepareRename enters inline rename mode for the selected session.
+func (m model) prepareRename() (tea.Model, tea.Cmd) {
+	rs := m.rows()
+	if len(rs) == 0 || m.cursor >= len(rs) {
+		return m, nil
+	}
+	r := rs[m.cursor]
+	m.sel = r.key
+	if r.n > 1 {
+		if m.open[r.project] {
+			m.msg = "select a session to rename"
+		} else {
+			m.msg = "expand group to rename a session"
+		}
+		m.msgErr = false
+		return m, nil
+	}
+	runes := []rune(r.s.Title)
+	m.rename = &renamePrompt{
+		sid:     r.s.SID,
+		project: r.project,
+		runes:   runes,
+		pos:     len(runes),
+	}
+	return m, nil
 }
 
 // prepareStop builds a confirmation prompt for stopping the selected session
